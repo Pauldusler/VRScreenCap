@@ -15,7 +15,10 @@ use engine::{
     vr::{enable_xr_runtime, OpenXRContext, SWAPCHAIN_COLOR_FORMAT, VIEW_COUNT, VIEW_TYPE},
     WgpuContext, WgpuLoader,
 };
-use loaders::{katanga_loader::KatangaLoaderContext, Loader, StereoMode};
+use frame_pacer::FrameFeed;
+#[cfg(target_os = "windows")]
+use loaders::katanga_loader::KatangaLoaderContext;
+use loaders::{CaptureSource, Loader, StereoMode};
 use log::LevelFilter;
 use log4rs::{
     append::file::FileAppender,
@@ -39,6 +42,7 @@ use crate::config::ConfigContext;
 mod config;
 mod conversions;
 mod engine;
+mod frame_pacer;
 mod loaders;
 
 #[derive(Clone)]
@@ -59,6 +63,25 @@ enum ToggleSetting {
 
 struct TrayState {
     pub message: Option<&'static TrayMessages>,
+}
+
+/// A `CaptureSource` whose slots are ready to be drawn.
+struct BoundCapture {
+    feed: Arc<FrameFeed>,
+    slots: Vec<Texture2D<Bound>>,
+}
+
+impl BoundCapture {
+    fn new(source: CaptureSource, context: &WgpuContext, layout: &BindGroupLayout) -> Self {
+        Self {
+            feed: source.feed,
+            slots: source
+                .slots
+                .into_iter()
+                .map(|slot| slot.bind_to_context(context, layout))
+                .collect(),
+        }
+    }
 }
 
 struct RecenterRequest {
@@ -238,10 +261,22 @@ fn run(
         "Blank",
     )?;
 
+    let mut screen_params = match config {
+        Some(ConfigContext {
+            last_config: Some(config),
+            ..
+        }) => config.clone(),
+        _ => AppConfig::parse(),
+    };
+
     let mut loaders: Vec<Box<dyn Loader>> = vec![
         #[cfg(target_os = "windows")]
         {
-            Box::<KatangaLoaderContext>::default()
+            Box::new(KatangaLoaderContext::new(
+                screen_params.frame_sync,
+                std::time::Duration::from_millis(screen_params.capture_delay_ms.into()),
+                screen_params.pacing_stats,
+            ))
         },
     ];
 
@@ -282,7 +317,12 @@ fn run(
         &texture_bind_group_layout,
     )?;
 
-    if let Some((texture, aspect, mode, loader)) = try_to_load_texture(&mut loaders, wgpu_context) {
+    let mut capture = None;
+
+    if let Some((texture, aspect, mode, loader, source)) =
+        try_to_load_texture(&mut loaders, wgpu_context)
+    {
+        capture = source.map(|s| BoundCapture::new(s, wgpu_context, &texture_bind_group_layout));
         screen_texture = texture.bind_to_context(wgpu_context, &texture_bind_group_layout);
         ambient_texture = get_ambient_texture(
             &screen_texture,
@@ -304,14 +344,6 @@ fn run(
                 contents: bytemuck::cast_slice(&[0, 1, 2]),
                 usage: wgpu::BufferUsages::INDEX,
             });
-
-    let mut screen_params = match config {
-        Some(ConfigContext {
-            last_config: Some(config),
-            ..
-        }) => config.clone(),
-        _ => AppConfig::parse(),
-    };
 
     let mut temporal_blur_params = TemporalBlurParams {
         jitter: [0.0, 0.0],
@@ -595,6 +627,7 @@ fn run(
     let mut session_running = false;
     let mut swapchain = None;
     let mut screen_invalidated = false;
+    let mut screen_params_changed = true;
     let mut recenter_request = None;
     let mut last_invalidation_check = std::time::Instant::now();
     let mut input_context = InputContext::init(&xr_context.instance)
@@ -624,9 +657,11 @@ fn run(
         }
 
         if screen_invalidated {
-            if let Some((texture, aspect, mode, loader)) =
+            if let Some((texture, aspect, mode, loader, source)) =
                 try_to_load_texture(&mut loaders, wgpu_context)
             {
+                capture =
+                    source.map(|s| BoundCapture::new(s, wgpu_context, &texture_bind_group_layout));
                 screen_texture = texture.bind_to_context(wgpu_context, &texture_bind_group_layout);
                 ambient_texture = get_ambient_texture(
                     &screen_texture,
@@ -639,29 +674,33 @@ fn run(
                 stereo_mode = mode;
                 current_loader = Some(loader);
                 screen.change_aspect_ratio(aspect_ratio);
-
-                wgpu_context.queue.write_buffer(
-                    &screen_model_matrix_buffer,
-                    0,
-                    bytemuck::cast_slice(&[screen.entity.uniform()]),
-                );
-
-                let width_multiplier = match &stereo_mode {
-                    StereoMode::FullSbs => 2,
-                    _ => 1,
-                };
-
-                wgpu_context.queue.write_buffer(
-                    &screen_params_buffer,
-                    0,
-                    bytemuck::cast_slice(&[screen_params.uniform(
-                        aspect,
-                        screen_texture.texture.width() * width_multiplier,
-                        ambient_texture.current().texture.width() * width_multiplier,
-                    )]),
-                );
+                screen_params_changed = true;
             }
             screen_invalidated = false;
+        }
+
+        if screen_params_changed {
+            wgpu_context.queue.write_buffer(
+                &screen_model_matrix_buffer,
+                0,
+                bytemuck::cast_slice(&[screen.entity.uniform()]),
+            );
+
+            let width_multiplier = match &stereo_mode {
+                StereoMode::FullSbs => 2,
+                _ => 1,
+            };
+
+            wgpu_context.queue.write_buffer(
+                &screen_params_buffer,
+                0,
+                bytemuck::cast_slice(&[screen_params.uniform(
+                    aspect_ratio,
+                    screen_texture.texture.width() * width_multiplier,
+                    ambient_texture.current().texture.width() * width_multiplier,
+                )]),
+            );
+            screen_params_changed = false;
         }
 
         let event = xr_context.instance.poll_event(&mut event_storage)?;
@@ -705,6 +744,22 @@ fn run(
                     #[cfg(feature = "profiling")]
                     profiling::scope!("Wait for frame");
                     let xr_frame_state = frame_wait.wait()?;
+
+                    // Hand capture slots back that the GPU has finished reading.
+                    wgpu_context.device.poll(wgpu::Maintain::Poll);
+
+                    // Also while not rendering, so no stale frames pile up.
+                    let captured_slot = capture.as_ref().and_then(|capture| {
+                        capture.feed.tick(
+                            xr_frame_state.predicted_display_time.as_nanos(),
+                            xr_frame_state.predicted_display_period.as_nanos(),
+                        )
+                    });
+                    let frame_texture = captured_slot
+                        .as_ref()
+                        .zip(capture.as_ref())
+                        .and_then(|(slot, capture)| capture.slots.get(slot.index()))
+                        .unwrap_or(&screen_texture);
 
                     // Must be called before any rendering is done!
                     frame_stream.begin()?;
@@ -793,7 +848,7 @@ fn run(
                             });
 
                         blit_pass.set_pipeline(&temporal_blur_pipeline);
-                        blit_pass.set_bind_group(0, screen_texture.bind_group(), &[]);
+                        blit_pass.set_bind_group(0, frame_texture.bind_group(), &[]);
                         blit_pass.set_bind_group(1, ambient_texture.previous(2).bind_group(), &[]);
                         blit_pass.set_bind_group(2, &global_temporal_blur_uniform_bind_group, &[]);
                         blit_pass.set_index_buffer(
@@ -832,7 +887,7 @@ fn run(
 
                         // Render the screen
                         rpass.set_pipeline(&screen_render_pipeline);
-                        rpass.set_bind_group(0, screen_texture.bind_group(), &[]);
+                        rpass.set_bind_group(0, frame_texture.bind_group(), &[]);
                         rpass.set_bind_group(1, &global_uniform_bind_group, &[]);
                         rpass.set_vertex_buffer(0, screen.mesh.vertex_buffer().slice(..));
                         rpass.set_index_buffer(
@@ -906,6 +961,12 @@ fn run(
 
                     log::trace!("Submit command buffer");
                     wgpu_context.queue.submit(iter::once(encoder.finish()));
+                    if let Some(slot) = captured_slot {
+                        // The capture must not overwrite the slot before then.
+                        wgpu_context
+                            .queue
+                            .on_submitted_work_done(move || drop(slot));
+                    }
 
                     #[cfg(feature = "profiling")]
                     profiling::scope!("Release Swapchain");
@@ -1042,7 +1103,7 @@ fn run(
             Some(TrayMessages::ToggleSettings(setting)) => match setting {
                 ToggleSetting::SwapEyes => {
                     screen_params.swap_eyes = !screen_params.swap_eyes;
-                    screen_invalidated = true;
+                    screen_params_changed = true;
                 }
                 ToggleSetting::FlipX => {
                     screen_params.flip_x = !screen_params.flip_x;
@@ -1052,7 +1113,7 @@ fn run(
                         }
                         _ => {}
                     }
-                    screen_invalidated = true;
+                    screen_params_changed = true;
                 }
                 ToggleSetting::FlipY => {
                     screen_params.flip_y = !screen_params.flip_y;
@@ -1062,12 +1123,12 @@ fn run(
                         }
                         _ => {}
                     }
-                    screen_invalidated = true;
+                    screen_params_changed = true;
                 }
                 ToggleSetting::AmbientLight => {
                     screen_params.ambient = !screen_params.ambient;
                     screen.change_ambient_mode(screen_params.ambient);
-                    screen_invalidated = true;
+                    screen_params_changed = true;
                 }
             },
             _ => {}
@@ -1090,7 +1151,7 @@ fn run(
                         screen.change_scale(screen_params.scale);
                         screen.change_distance(-screen_params.distance);
                         screen.change_ambient_mode(screen_params.ambient);
-                        screen_invalidated = true;
+                        screen_params_changed = true;
                     }
                 }
             }
@@ -1205,7 +1266,13 @@ fn check_loader_invalidation(
 fn try_to_load_texture(
     loaders: &mut [Box<dyn loaders::Loader>],
     wgpu_context: &WgpuContext,
-) -> Option<(Texture2D<Unbound>, f32, StereoMode, usize)> {
+) -> Option<(
+    Texture2D<Unbound>,
+    f32,
+    StereoMode,
+    usize,
+    Option<CaptureSource>,
+)> {
     for (loader_idx, loader) in loaders.iter_mut().enumerate() {
         if let Ok(tex_source) = loader.load(&wgpu_context.instance, &wgpu_context.device) {
             return Some((
@@ -1213,6 +1280,7 @@ fn try_to_load_texture(
                 (tex_source.width as f32 / 2.0) / tex_source.height as f32,
                 tex_source.stereo_mode,
                 loader_idx,
+                tex_source.capture,
             ));
         }
     }

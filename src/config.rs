@@ -1,6 +1,6 @@
 use std::sync::mpsc::{channel, Receiver};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +15,15 @@ pub struct ScreenParamsUniform {
     aspect_ratio: f32,
     screen_width: u32,
     ambient_width: u32,
+}
+
+#[derive(ValueEnum, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FrameSync {
+    // Follow the game's frame signal and even out jitter with a small queue
+    Buffered,
+    // Sample the shared texture whenever the headset needs a frame
+    Direct,
 }
 
 #[derive(Parser, Serialize, Deserialize, Debug, Clone)]
@@ -44,6 +53,15 @@ pub struct AppConfig {
     // Wether ambient light should be used, default: false, usage: --ambient=true
     #[clap(short, long, value_parser, default_value_t = false)]
     pub ambient: bool,
+    // How frames are taken over from the game, default: buffered, usage: --frame-sync=direct (read at startup)
+    #[clap(long, value_enum, default_value_t = FrameSync::Buffered)]
+    pub frame_sync: FrameSync,
+    // Milliseconds between the game's frame signal and the copy, default: 0, usage: --capture-delay-ms=2 (read at startup)
+    #[clap(long, value_parser = clap::value_parser!(u8).range(0..=20), default_value_t = 0)]
+    pub capture_delay_ms: u8,
+    // Log frame pacing every 10 seconds, usage: --pacing-stats (read at startup)
+    #[clap(long)]
+    pub pacing_stats: bool,
     // Configuration file to watch for live changes, usage: --config-file=config.json
     #[clap(short, long, value_parser)]
     pub config_file: Option<String>,
@@ -90,6 +108,9 @@ impl Default for AppConfig {
             scale: 40.0,
             config_file: None,
             ambient: false,
+            frame_sync: FrameSync::Buffered,
+            capture_delay_ms: 0,
+            pacing_stats: false,
         }
     }
 }
@@ -166,5 +187,35 @@ impl ConfigContext {
             self.last_config = Some(params);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_sync_options_match_between_arguments_and_file() {
+        let defaults = AppConfig::try_parse_from(["vr-screen-cap"]).unwrap();
+        assert_eq!(defaults.frame_sync, FrameSync::Buffered);
+        assert_eq!(defaults.capture_delay_ms, 0);
+        assert!(!defaults.pacing_stats);
+
+        let arguments = AppConfig::try_parse_from([
+            "vr-screen-cap",
+            "--frame-sync=direct",
+            "--capture-delay-ms=4",
+            "--pacing-stats",
+        ])
+        .unwrap();
+        let file: AppConfig = serde_json::from_str(
+            r#"{"frame_sync":"direct","capture_delay_ms":4,"pacing_stats":true}"#,
+        )
+        .unwrap();
+        for config in [arguments, file] {
+            assert_eq!(config.frame_sync, FrameSync::Direct);
+            assert_eq!(config.capture_delay_ms, 4);
+            assert!(config.pacing_stats);
+        }
     }
 }

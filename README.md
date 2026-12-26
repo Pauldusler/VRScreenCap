@@ -42,6 +42,9 @@ vr-screen-cap.exe [OPTIONS]
     --distance=20.0
     --scale=10.0
     --ambient=false
+    --frame-sync=buffered
+    --capture-delay-ms=0
+    --pacing-stats
     --config-file=<file-path>
 ```
 Where every distance is in meters. The effects of horizontal and vertical curvature are summed together, with a curvature of 1.0 the center of the screen will be bent inwards of about half its size.
@@ -56,6 +59,18 @@ A json configuration file can be provided and it will be watched for changes, th
 }
 ```
 
+### Frame pacing
+The game and the headset run on separate clocks. Even at the same nominal rate they drift apart, which shows up as phases of stutter when the headset reads the shared image just as the game replaces it.
+
+- `--frame-sync=buffered` (default) copies every frame when the game signals it (`Local\KatangaFrameReady`, sent by [UU3D](https://github.com/oneup03/UU3D)) and evens out jitter with a short queue. This adds roughly 1-2 frames of latency. A single frame is still repeated or skipped each time the clocks have drifted apart by a whole frame. Sources without the signal are shown as with `direct`.
+- `--frame-sync=direct` reads the shared image whenever the headset needs a frame: lowest latency, no protection against stutter or tearing.
+- `--capture-delay-ms=<0-20>` waits between the signal and the copy. The signal can arrive before the GPU has drawn the frame; if you see tearing, raise this in steps of 2.
+- `--pacing-stats` writes a line to `output.log` every 10 seconds: frame intervals of game and headset, repeated and skipped frames, average queue length and missed headset frames. With `direct`, repeated and skipped frames are estimated from the signal.
+
+These options are read at startup. In the json configuration they are called `frame_sync`, `capture_delay_ms` and `pacing_stats`. The buffer takes six copies of the shared image in video memory, about 400 MB at 4K per eye.
+
+For UU3D, set *VSync Override* to *Use In-Game Setting*, turn off VSync in the game and *Uncap Framerate* in UU3D, and limit the game to the headset rate with a single frame limiter (e.g. `t.MaxFPS=72`). *No-Tear Fast* replaces `t.MaxFPS` with a cap based on the monitor's refresh rate, *Force On* and *Force 1/2* tie the game to the monitor. With *Synchronized Sequential* or *Alternating* the game needs twice the headset rate, e.g. 144 fps for 72 Hz.
+
 ## Build Info
 
 ### Windows
@@ -63,6 +78,7 @@ The release version published here were compiled with the following configuratio
 ```
 cargo build --release --no-default-features
 ```
+With CMake 4 or newer, set the environment variable `CMAKE_POLICY_VERSION_MINIMUM=3.5` first.
 
 ### Android Targets
 Standalone is still in experimental phase:
