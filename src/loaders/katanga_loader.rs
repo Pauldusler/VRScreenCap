@@ -1,3 +1,5 @@
+use std::{sync::Arc, time::Duration};
+
 use anyhow::{bail, Context};
 use ash::vk;
 use wgpu::{Device, Instance, Queue};
@@ -21,15 +23,20 @@ use windows::{
 };
 
 use crate::{
+    config::FrameSync,
     engine::{
         formats::InternalColorFormat,
         texture::{Bound, Texture2D},
     },
+    frame_pacer::{FrameFeed, PacingMode},
     loaders::StereoMode,
     utils::external_texture::{ExternalApi, ExternalTextureInfo},
 };
 
-use super::{Loader, TextureSource};
+use super::{
+    katanga_capture::{CaptureRing, CopyTarget, FrameReadyEvent, KatangaCapture},
+    CaptureSource, Loader, TextureSource,
+};
 
 pub struct KatangaLoaderContext {
     katanga_file_handle: Option<HANDLE>,
@@ -37,6 +44,10 @@ pub struct KatangaLoaderContext {
     current_address: usize,
     d3d11: Option<D3D11Context>,
     d3d12: Option<D3D12Context>,
+    frame_sync: FrameSync,
+    capture_delay: Duration,
+    pacing_stats: bool,
+    capture: Option<KatangaCapture>,
 }
 
 impl KatangaLoaderContext {
@@ -96,15 +107,70 @@ impl KatangaLoaderContext {
     }
 }
 
-impl Default for KatangaLoaderContext {
-    fn default() -> Self {
+impl KatangaLoaderContext {
+    pub fn new(frame_sync: FrameSync, capture_delay: Duration, pacing_stats: bool) -> Self {
         Self {
             d3d11: D3D11Context::new().ok(),
             d3d12: D3D12Context::new().ok(),
             katanga_file_handle: None,
             katanga_file_mapping: None,
             current_address: 0,
+            frame_sync,
+            capture_delay,
+            pacing_stats,
+            capture: None,
         }
+    }
+
+    /// Starts following the game's frame signal, if there is one.
+    fn start_capture(
+        &mut self,
+        source: ID3D11Texture2D,
+        tex_info: &ExternalTextureInfo,
+        view_format: Option<InternalColorFormat>,
+        device: &Device,
+    ) -> anyhow::Result<Option<CaptureSource>> {
+        if self.frame_sync == FrameSync::Direct && !self.pacing_stats {
+            return Ok(None);
+        }
+        let Some(frame_ready) = FrameReadyEvent::open() else {
+            log::info!("The game offers no frame signal, showing the shared texture directly");
+            return Ok(None);
+        };
+
+        let (mode, target, slots) = match self.frame_sync {
+            FrameSync::Direct => (PacingMode::Latest, None, vec![]),
+            FrameSync::Buffered => {
+                let d3d11_device = &self.d3d11.as_ref().context("No D3D11 device found")?.device;
+                let ring = CaptureRing::new(d3d11_device, &source)?;
+                let slots = ring
+                    .handles
+                    .iter()
+                    .map(|handle| {
+                        ExternalTextureInfo {
+                            actual_handle: handle.0 as usize,
+                            ..*tex_info
+                        }
+                        .map_as_wgpu_texture(
+                            "Katanga Capture Slot",
+                            device,
+                            view_format,
+                        )
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let target = CopyTarget::new(d3d11_device, source, ring)?;
+                (PacingMode::Buffered, Some(target), slots)
+            }
+        };
+        let feed = Arc::new(FrameFeed::new(mode, self.pacing_stats));
+        self.capture = Some(KatangaCapture::start(
+            frame_ready,
+            target,
+            feed.clone(),
+            self.capture_delay,
+        )?);
+        log::info!("Following the game's frame signal, mode {:?}", mode);
+        Ok(Some(CaptureSource { feed, slots }))
     }
 }
 
@@ -139,7 +205,10 @@ impl D3D11Context {
     }
 
     #[cfg_attr(feature = "profiling", profiling::function)]
-    fn get_d3d11_texture_info(&self, handle: HANDLE) -> anyhow::Result<ExternalTextureInfo> {
+    fn open_texture(
+        &self,
+        handle: HANDLE,
+    ) -> anyhow::Result<(ExternalTextureInfo, ID3D11Texture2D)> {
         let mut d3d11_texture: Option<ID3D11Texture2D> = None;
         unsafe { self.device.OpenSharedResource(handle, &mut d3d11_texture) }?;
         let d3d11_texture = d3d11_texture.context("Failed to open shared DX11 texture")?;
@@ -149,7 +218,7 @@ impl D3D11Context {
         let format: InternalColorFormat = texture_desc.Format.try_into()?;
         log::info!("Got texture from DX11 with format {:?}", format);
 
-        Ok(ExternalTextureInfo {
+        let tex_info = ExternalTextureInfo {
             external_api: ExternalApi::D3D11,
             width: texture_desc.Width,
             height: texture_desc.Height,
@@ -158,7 +227,8 @@ impl D3D11Context {
             mip_levels: texture_desc.MipLevels,
             format,
             actual_handle: handle.0 as usize,
-        })
+        };
+        Ok((tex_info, d3d11_texture))
     }
 }
 
@@ -226,6 +296,7 @@ impl Loader for KatangaLoaderContext {
         device: &Device,
         _queue: &Queue,
     ) -> anyhow::Result<TextureSource> {
+        self.capture = None;
         self.map_katanga_file()?;
 
         let address = unsafe { *(self.katanga_file_mapping.as_ref().unwrap().Value as *mut usize) };
@@ -233,16 +304,18 @@ impl Loader for KatangaLoaderContext {
         let tex_handle = self.current_address as vk::HANDLE;
         log::info!("{:#01x}", tex_handle as usize);
 
-        let tex_info = self
+        let (tex_info, d3d11_texture) = self
             .d3d11
             .as_ref()
-            .map(|d3d11| d3d11.get_d3d11_texture_info(HANDLE(tex_handle as isize)))
+            .map(|d3d11| d3d11.open_texture(HANDLE(tex_handle as isize)))
             .unwrap_or(Err(anyhow::anyhow!("No D3D11 device found")))
+            .map(|(tex_info, texture)| (tex_info, Some(texture)))
             .or_else(|_| {
                 self.d3d12
                     .as_ref()
                     .map(|d3d12| d3d12.get_d3d12_named_texture_info(w!("DX12VRStream")))
-                    .unwrap_or(Err(anyhow::anyhow!("No D3D11 device found")))
+                    .unwrap_or(Err(anyhow::anyhow!("No D3D12 device found")))
+                    .map(|tex_info| (tex_info, None))
             })?;
 
         if tex_info.actual_handle != self.current_address {
@@ -260,11 +333,23 @@ impl Loader for KatangaLoaderContext {
         let internal_texture =
             tex_info.map_as_wgpu_texture("KatangaStream", device, view_formats)?;
 
+        let capture = d3d11_texture.and_then(|source| {
+            self.start_capture(source, &tex_info, view_formats, device)
+                .unwrap_or_else(|err| {
+                    log::error!(
+                        "Cannot capture, showing the shared texture directly: {}",
+                        err
+                    );
+                    None
+                })
+        });
+
         Ok(TextureSource {
             texture: internal_texture,
             width: tex_info.width,
             height: tex_info.height,
             stereo_mode: Some(StereoMode::FullSbs),
+            capture,
         })
     }
 

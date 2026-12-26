@@ -1,9 +1,16 @@
+use std::sync::Arc;
+
 use wgpu::{CommandEncoder, Device, Instance, Queue};
 
-use crate::engine::texture::{Bound, Texture2D, Unbound};
+use crate::{
+    engine::texture::{Bound, Texture2D, Unbound},
+    frame_pacer::FrameFeed,
+};
 
 pub mod blank_loader;
 
+#[cfg(target_os = "windows")]
+mod katanga_capture;
 #[cfg(target_os = "windows")]
 pub mod katanga_loader;
 
@@ -18,6 +25,14 @@ pub struct TextureSource {
     pub width: u32,
     pub height: u32,
     pub stereo_mode: Option<StereoMode>,
+    pub capture: Option<CaptureSource>,
+}
+
+/// Frames captured on the game's signal, to be shown instead of `texture`.
+pub struct CaptureSource {
+    pub feed: Arc<FrameFeed>,
+    /// Indexed by the slots `feed` hands out.
+    pub slots: Vec<Texture2D<Unbound>>,
 }
 
 #[allow(unused)]

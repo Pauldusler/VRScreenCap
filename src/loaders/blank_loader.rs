@@ -27,6 +27,7 @@ impl Loader for BlankLoader {
             width: 1,
             height: 1,
             stereo_mode: None,
+            capture: None,
         })
     }
 

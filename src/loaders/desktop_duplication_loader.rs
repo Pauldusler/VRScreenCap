@@ -87,11 +87,13 @@ impl Loader for DesktopDuplicationLoader {
             .context("Cannot map desktop duplication output to WGPU texture")?;
 
         self.resolution = Some(resolution);
+        self.invalid = false;
         Ok(super::TextureSource {
             texture,
             width,
             height,
             stereo_mode: None,
+            capture: None,
         })
     }
 
@@ -187,3 +189,64 @@ auto_map!(InternalColorFormat ColorFormat {
     (InternalColorFormat::Y410, ColorFormat::Y410),
     (InternalColorFormat::P010, ColorFormat::YUV420_10bit)
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    };
+
+    /// Needs an unlocked desktop that is not entirely black:
+    /// `cargo test -- --ignored --nocapture desktop`
+    #[test]
+    #[ignore]
+    fn desktop_is_captured_and_not_black() {
+        let mut loader = DesktopDuplicationLoader::new(0).unwrap();
+        let mut frame = None;
+        for _ in 0..50 {
+            match loader.capturer.acquire_next_frame_now() {
+                Ok(texture) => frame = Some(texture),
+                Err(err) => println!("no frame yet: {err:?}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let frame = frame.expect("no desktop frame");
+        println!("format {:?}", frame.desc().format);
+        let source: ID3D11Texture2D = frame.as_raw_ref().cast().unwrap();
+        let resource: IDXGIResource = source.cast().unwrap();
+        assert!(!unsafe { resource.GetSharedHandle() }.unwrap().is_invalid());
+
+        let (device, context) = loader.capturer.get_device_and_ctx();
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            source.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .unwrap();
+            let staging = staging.unwrap();
+            context.CopyResource(&staging, &source);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            let row_bytes = desc.Width as usize * 4;
+            let lit = (0..desc.Height as usize)
+                .flat_map(|y| {
+                    let row = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
+                    std::slice::from_raw_parts(row, row_bytes).chunks_exact(4)
+                })
+                .filter(|pixel| pixel[..3].iter().any(|&channel| channel > 8))
+                .count();
+            context.Unmap(&staging, 0);
+            println!("{}x{}, {lit} lit pixels", desc.Width, desc.Height);
+            assert!(lit > 0, "the captured desktop is black");
+        }
+    }
+}

@@ -49,6 +49,7 @@ impl Loader for CaptrLoader {
             width,
             height,
             stereo_mode: None,
+            capture: None,
         })
     }
 

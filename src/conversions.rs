@@ -11,12 +11,13 @@ pub fn vulkan_image_to_texture(
     image: vk::Image,
     tex_desc: TextureDescriptor,
     hal_tex_desc: wgpu_hal::TextureDescriptor,
+    drop_guard: Option<wgpu_hal::DropGuard>,
 ) -> wgpu::Texture {
     let texture = unsafe {
         <wgpu_hal::api::Vulkan as wgpu_hal::Api>::Device::texture_from_raw(
             image,
             &hal_tex_desc,
-            None,
+            drop_guard,
         )
     };
 

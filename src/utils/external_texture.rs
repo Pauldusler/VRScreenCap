@@ -22,9 +22,27 @@ pub(crate) struct ExternalTextureInfo {
     pub(crate) actual_handle: usize,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum ExternalApi {
     D3D11,
     D3D12,
+}
+
+/// Frees an imported image together with its memory.
+struct ImportedImage {
+    device: ash::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+}
+
+impl Drop for ImportedImage {
+    fn drop(&mut self) {
+        // Null handles are ignored by both calls.
+        unsafe {
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
 }
 
 impl ExternalTextureInfo {
@@ -37,10 +55,15 @@ impl ExternalTextureInfo {
     ) -> anyhow::Result<Texture2D<Unbound>> {
         let tex_handle = self.actual_handle as vk::HANDLE;
         let vk_format = self.format.try_into()?;
-        let raw_image: Option<anyhow::Result<vk::Image>> = unsafe {
+        let imported: Option<anyhow::Result<ImportedImage>> = unsafe {
             device.as_hal::<Vulkan, _, _>(|device| {
                 device.map(|device| {
                     let raw_device = device.raw_device();
+                    let mut imported = ImportedImage {
+                        device: raw_device.clone(),
+                        image: vk::Image::null(),
+                        memory: vk::DeviceMemory::null(),
+                    };
                     //let raw_phys_device = device.raw_physical_device();
                     let handle_type = match self.external_api {
                         ExternalApi::D3D11 => {
@@ -69,8 +92,8 @@ impl ExternalTextureInfo {
                         .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED)
                         .sharing_mode(vk::SharingMode::EXCLUSIVE);
 
-                    let raw_image = raw_device.create_image(&image_create_info, None)?;
-                    let img_requirements = raw_device.get_image_memory_requirements(raw_image);
+                    imported.image = raw_device.create_image(&image_create_info, None)?;
+                    let img_requirements = raw_device.get_image_memory_requirements(imported.image);
 
                     let mut import_memory_info = vk::ImportMemoryWin32HandleInfoKHR::builder()
                         .handle_type(handle_type)
@@ -81,23 +104,23 @@ impl ExternalTextureInfo {
                         .allocation_size(img_requirements.size)
                         .memory_type_index(0);
 
-                    let allocated_memory = raw_device.allocate_memory(&allocate_info, None)?;
-                    raw_device.bind_image_memory(raw_image, allocated_memory, 0)?;
+                    imported.memory = raw_device.allocate_memory(&allocate_info, None)?;
+                    raw_device.bind_image_memory(imported.image, imported.memory, 0)?;
 
-                    Ok(raw_image)
+                    Ok(imported)
                 })
             })
         };
 
         let view_formats = build_view_formats(view_format)?;
-        let raw_image = raw_image
+        let imported = imported
             .context("Failed to get hal device")?
             .context("Failed to map external texture")?;
 
         let wgpu_texture_format: TextureFormat = self.format.try_into()?;
         let texture = vulkan_image_to_texture(
             device,
-            raw_image,
+            imported.image,
             wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
@@ -127,6 +150,7 @@ impl ExternalTextureInfo {
                 usage: TextureUses::RESOURCE | TextureUses::COPY_SRC,
                 memory_flags: MemoryFlags::empty(),
             },
+            Some(Box::new(imported)),
         );
 
         Ok(Texture2D::<Unbound>::from_wgpu(

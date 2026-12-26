@@ -186,7 +186,8 @@ impl<State> Texture2D<State> {
         };
 
         // Create a WGPU image view for this image
-        let wgpu_texture = vulkan_image_to_texture(device, image, wgpu_tex_desc, wgpu_hal_tex_desc);
+        let wgpu_texture =
+            vulkan_image_to_texture(device, image, wgpu_tex_desc, wgpu_hal_tex_desc, None);
 
         Ok(Self::from_wgpu(device, wgpu_texture, view_format))
     }

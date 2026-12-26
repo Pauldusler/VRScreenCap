@@ -1,4 +1,4 @@
-use std::ffi::c_char;
+use std::ffi::{c_char, CStr};
 
 use anyhow::{bail, Context};
 use ash::vk::{self, Handle, QueueGlobalPriorityKHR};
@@ -136,8 +136,6 @@ fn instance_flags() -> hal::InstanceFlags {
 
 #[cfg(not(feature = "dist"))]
 fn vulkan_layers() -> Vec<*const c_char> {
-    use std::ffi::CStr;
-
     let layer_names = [CStr::from_bytes_with_nul(b"VK_LAYER_KHRONOS_validation\0").unwrap()];
     layer_names
         .iter()
@@ -366,18 +364,31 @@ impl WgpuLoader for OpenXRContext {
             vk_instance: &vk_instance,
         };
 
-        let mut global_queue_priority = vk::DeviceQueueGlobalPriorityCreateInfoKHR::builder()
-            .global_priority(QueueGlobalPriorityKHR::HIGH);
-
-        let mut device_creation_result =
-            create_vk_device(device_create_info, Some(&mut global_queue_priority));
-
-        if device_creation_result.is_err() {
-            log::warn!("Failed to create Vulkan device with realtime priority, trying without");
-            device_creation_result = create_vk_device(device_create_info, None);
-        }
-
-        let (device_extensions, family_info, vk_device) = device_creation_result?;
+        // The compositor deadline is easily missed behind a busy game, so ask for a
+        // queue that gets ahead of it. High priorities may need privileges we do not
+        // have: step down until one is granted.
+        let (device_extensions, vk_device) = [
+            QueueGlobalPriorityKHR::REALTIME,
+            QueueGlobalPriorityKHR::HIGH,
+        ]
+        .into_iter()
+        .find_map(
+            |priority| match create_vk_device(device_create_info, Some(priority)) {
+                Ok(created) => {
+                    log::info!("Vulkan queue priority: {:?}", priority);
+                    Some(created)
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Vulkan queue priority {:?} not granted: {:#}",
+                        priority,
+                        err
+                    );
+                    None
+                }
+            },
+        )
+        .map_or_else(|| create_vk_device(device_create_info, None), Ok)?;
 
         let vk_device_ptr = vk_device.handle().as_raw();
         log::info!("Successfully created Vulkan device");
@@ -388,7 +399,7 @@ impl WgpuLoader for OpenXRContext {
                 true, //    TODO: is this right?
                 &device_extensions,
                 wgpu_features,
-                family_info.queue_family_index,
+                queue_family_index,
                 0,
             )?
         };
@@ -422,7 +433,7 @@ impl WgpuLoader for OpenXRContext {
             device: wgpu_device,
             physical_device: wgpu_adapter,
             queue: wgpu_queue,
-            family_queue_index: family_info.queue_family_index,
+            family_queue_index: queue_family_index,
             vk_entry,
             vk_device_ptr,
             vk_instance_ptr: vk_instance.handle().as_raw(),
@@ -507,17 +518,10 @@ struct VkDeviceCreateInfo<'a> {
     vk_instance: &'a ash::Instance,
 }
 
-fn create_vk_device<'a>(
+fn create_vk_device(
     create_info: VkDeviceCreateInfo<'_>,
-    global_queue_priority: Option<&'a mut vk::DeviceQueueGlobalPriorityCreateInfoKHR>,
-) -> Result<
-    (
-        Vec<&'static std::ffi::CStr>,
-        vk::DeviceQueueCreateInfoBuilder<'a>,
-        ash::Device,
-    ),
-    anyhow::Error,
-> {
+    global_queue_priority: Option<QueueGlobalPriorityKHR>,
+) -> anyhow::Result<(Vec<&'static CStr>, ash::Device)> {
     let VkDeviceCreateInfo {
         xr_instance,
         system_id,
@@ -534,13 +538,32 @@ fn create_vk_device<'a>(
         .required_device_extensions(wgpu_features);
     #[cfg(target_os = "windows")]
     device_extensions.push(ash::extensions::khr::ExternalMemoryWin32::name());
+    if global_queue_priority.is_some() {
+        // The requested priority only counts with the extension enabled.
+        let extension =
+            unsafe { vk_instance.enumerate_device_extension_properties(vk_physical_device) }?
+                .iter()
+                .map(|extension| unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) })
+                .find_map(|name| {
+                    [
+                        vk::KhrGlobalPriorityFn::name(),
+                        vk::ExtGlobalPriorityFn::name(),
+                    ]
+                    .into_iter()
+                    .find(|&known| known == name)
+                })
+                .context("The driver does not support global queue priorities")?;
+        device_extensions.push(extension);
+    }
     log::info!("Requested device extensions: {:?}", device_extensions);
+    let mut priority_info = vk::DeviceQueueGlobalPriorityCreateInfoKHR::builder()
+        .global_priority(global_queue_priority.unwrap_or(QueueGlobalPriorityKHR::MEDIUM));
     let mut family_info = vk::DeviceQueueCreateInfo::builder()
         .queue_family_index(queue_family_index)
         .queue_priorities(&[1.0]);
 
-    if let Some(global_queue_priority) = global_queue_priority {
-        family_info = family_info.push_next(global_queue_priority);
+    if global_queue_priority.is_some() {
+        family_info = family_info.push_next(&mut priority_info);
     }
 
     let device_extensions_ptrs = device_extensions
@@ -576,5 +599,5 @@ fn create_vk_device<'a>(
             ash::Device::load(vk_instance.fp_v1_0(), vk::Device::from_raw(vk_device as _))
         }
     };
-    Ok((device_extensions, family_info, vk_device))
+    Ok((device_extensions, vk_device))
 }
