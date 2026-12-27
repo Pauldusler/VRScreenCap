@@ -15,6 +15,8 @@ mod katanga_capture;
 pub mod katanga_loader;
 
 #[cfg(target_os = "windows")]
+mod desktop_capture;
+#[cfg(target_os = "windows")]
 pub mod desktop_duplication_loader;
 
 #[cfg(target_os = "unix")]

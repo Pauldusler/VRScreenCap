@@ -277,6 +277,7 @@ fn run(
         },
         Box::<BlankLoader>::default(),
     ];
+    let mut loader_errors = vec![None; loaders.len()];
 
     let texture_bind_group_layout =
         wgpu_context
@@ -650,9 +651,12 @@ fn run(
             #[cfg(feature = "profiling")]
             profiling::scope!("Loader Upgrade");
 
-            if let Some((texture, aspect, mode, loader, source)) =
-                try_to_load_texture(&mut loaders, wgpu_context, current_loader)
-            {
+            if let Some((texture, aspect, mode, loader, source)) = try_to_load_texture(
+                &mut loaders,
+                &mut loader_errors,
+                wgpu_context,
+                current_loader,
+            ) {
                 let mode = mode.unwrap_or(default_stereo_mode.clone());
                 capture =
                     source.map(|s| BoundCapture::new(s, wgpu_context, &texture_bind_group_layout));
@@ -691,12 +695,19 @@ fn run(
             let new_loader = current_loader
                 .map(|loader_idx| (loaders.get_mut(loader_idx), loader_idx))
                 .filter(|(loader, _)| loader.is_some())
-                .map(|(loader, loader_idx)| try_loader(loader.unwrap(), wgpu_context, loader_idx))
+                .map(|(loader, loader_idx)| {
+                    try_loader(
+                        loader.unwrap(),
+                        &mut loader_errors[loader_idx],
+                        wgpu_context,
+                        loader_idx,
+                    )
+                })
                 .map(|loader| {
                     if loader.is_some() {
                         loader
                     } else {
-                        try_to_load_texture(&mut loaders, wgpu_context, None)
+                        try_to_load_texture(&mut loaders, &mut loader_errors, wgpu_context, None)
                     }
                 })
                 .unwrap_or_default();
@@ -1445,6 +1456,7 @@ type LoadedTexture = (
 #[cfg_attr(feature = "profiling", profiling::function)]
 fn try_to_load_texture(
     loaders: &mut [Box<dyn loaders::Loader>],
+    loader_errors: &mut [Option<String>],
     wgpu_context: &WgpuContext,
     current_loader: Option<usize>,
 ) -> Option<LoadedTexture> {
@@ -1453,7 +1465,12 @@ fn try_to_load_texture(
             break;
         }
 
-        let loaded_texture = try_loader(loader, wgpu_context, loader_idx);
+        let loaded_texture = try_loader(
+            loader,
+            &mut loader_errors[loader_idx],
+            wgpu_context,
+            loader_idx,
+        );
         if loaded_texture.is_some() {
             return loaded_texture;
         }
@@ -1464,28 +1481,40 @@ fn try_to_load_texture(
 #[cfg_attr(feature = "profiling", profiling::function)]
 fn try_loader(
     loader: &mut Box<dyn Loader>,
+    last_error: &mut Option<String>,
     wgpu_context: &WgpuContext,
     loader_idx: usize,
 ) -> Option<LoadedTexture> {
-    if let Ok(tex_source) = loader.load(
+    match loader.load(
         &wgpu_context.instance,
         &wgpu_context.device,
         &wgpu_context.queue,
     ) {
-        let aspect_ratio_multiplier = tex_source
-            .stereo_mode
-            .as_ref()
-            .map(|stereo_mode| stereo_mode.aspect_ratio_multiplier())
-            .unwrap_or(1.0);
-        return Some((
-            tex_source.texture,
-            (tex_source.width as f32 * aspect_ratio_multiplier) / tex_source.height as f32,
-            tex_source.stereo_mode,
-            loader_idx,
-            tex_source.capture,
-        ));
+        Ok(tex_source) => {
+            *last_error = None;
+            let aspect_ratio_multiplier = tex_source
+                .stereo_mode
+                .as_ref()
+                .map(|stereo_mode| stereo_mode.aspect_ratio_multiplier())
+                .unwrap_or(1.0);
+            Some((
+                tex_source.texture,
+                (tex_source.width as f32 * aspect_ratio_multiplier) / tex_source.height as f32,
+                tex_source.stereo_mode,
+                loader_idx,
+                tex_source.capture,
+            ))
+        }
+        Err(error) => {
+            // Loaders are retried all the time, only report what is new.
+            let error = format!("{error:#}");
+            if last_error.as_ref() != Some(&error) {
+                log::warn!("Loader {loader_idx} is unavailable: {error}");
+                *last_error = Some(error);
+            }
+            None
+        }
     }
-    None
 }
 
 #[cfg_attr(target_os = "android", ndk_glue::main(backtrace = "full"))]
