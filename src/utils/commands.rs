@@ -33,6 +33,12 @@ pub(crate) struct AppState {
     pub message: Option<&'static AppCommands>,
 }
 
+impl AppState {
+    pub fn quit_requested(&self) -> bool {
+        matches!(self.message, Some(AppCommands::Quit))
+    }
+}
+
 pub(crate) struct RecenterRequest {
     pub delay: i64,
     pub horizon_locked: bool,
@@ -44,6 +50,11 @@ impl AppContext {
 
         #[cfg(not(target_os = "android"))]
         let tray = tray::build_tray(&state)?;
+
+        #[cfg(target_os = "windows")]
+        if let Err(err) = super::close_window::open(&state) {
+            log::warn!("Other programs cannot close VRScreenCap gracefully: {err:#}");
+        }
 
         Ok(Self {
             state,

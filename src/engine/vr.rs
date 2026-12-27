@@ -1,4 +1,7 @@
-use std::ffi::{c_char, CStr};
+use std::{
+    ffi::{c_char, CStr},
+    sync::Mutex,
+};
 
 use anyhow::{bail, Context};
 use ash::vk::{self, Handle, QueueGlobalPriorityKHR};
@@ -8,7 +11,7 @@ use wgpu::Device;
 use wgpu_hal as hal;
 use xr::SystemId;
 
-use crate::engine::swapchain::SwapchainCreationInfo;
+use crate::{engine::swapchain::SwapchainCreationInfo, utils::commands::AppState};
 
 use super::{
     formats::InternalColorFormat, swapchain::Swapchain, WgpuContext, WgpuLoader, WgpuRunner,
@@ -38,7 +41,7 @@ pub fn openxr_layers() -> [&'static str; 0] {
 }
 
 #[cfg_attr(feature = "profiling", profiling::function)]
-pub fn enable_xr_runtime() -> anyhow::Result<OpenXRContext> {
+pub fn enable_xr_runtime(app_state: &Mutex<AppState>) -> anyhow::Result<OpenXRContext> {
     #[cfg(not(target_os = "android"))]
     let entry = openxr::Entry::linked();
     #[cfg(target_os = "android")]
@@ -100,6 +103,9 @@ pub fn enable_xr_runtime() -> anyhow::Result<OpenXRContext> {
                     return Err(err.into());
                 }
             }
+        }
+        if app_state.lock().is_ok_and(|state| state.quit_requested()) {
+            bail!("Asked to quit while waiting for a headset");
         }
         log::warn!("No HMD detected, trying again in 1 second");
         std::thread::sleep(std::time::Duration::from_secs(1));

@@ -114,7 +114,7 @@ pub fn launch() {
         }
     };
 
-    let mut xr_context = match enable_xr_runtime() {
+    let mut xr_context = match enable_xr_runtime(&app.state) {
         Ok(xr_context) => xr_context,
         Err(err) => {
             log::error!("Failed to enable OpenXR runtime: {}", err);
