@@ -14,12 +14,12 @@ use crate::{
     utils::external_texture::{ExternalApi, ExternalTextureInfo},
 };
 
-use super::{desktop_capture::DesktopCapture, Loader};
+use super::{desktop_capture::DesktopCapture, CaptureSource, Loader};
 
 pub struct DesktopDuplicationLoader {
     screen_index: usize,
     capture: DesktopCapture,
-    current_handle: Option<HANDLE>,
+    generation: u64,
     resolution: Option<(u32, u32)>,
     invalid: bool,
 }
@@ -35,28 +35,33 @@ impl Loader for DesktopDuplicationLoader {
         let resolution = self.capture.display_size()?;
         let (width, height) = resolution;
 
-        let frame = self
+        let picture = self
             .capture
-            .acquire()
+            .wait_for_picture()
             .with_context(|| format!("Cannot capture screen {}", self.screen_index))?;
-        self.current_handle = Some(frame.handle);
-
-        let texture = ExternalTextureInfo {
-            external_api: ExternalApi::D3D11,
-            width: frame.width,
-            height: frame.height,
-            array_size: 1u32,
-            sample_count: 1u32,
-            mip_levels: 1u32,
-            format: InternalColorFormat::Bgra8Unorm,
-            actual_handle: frame.handle.0 as usize,
-        }
-        .map_as_wgpu_texture(
-            format!("DD Screen Capture Texture #{}", self.screen_index).as_str(),
-            device,
-            None,
-        )
-        .context("Cannot map desktop duplication output to WGPU texture")?;
+        let label = format!("DD Screen Capture Texture #{}", self.screen_index);
+        let import = |handle: &HANDLE| {
+            ExternalTextureInfo {
+                external_api: ExternalApi::D3D11,
+                width: picture.width,
+                height: picture.height,
+                array_size: 1u32,
+                sample_count: 1u32,
+                mip_levels: 1u32,
+                format: InternalColorFormat::Bgra8Unorm,
+                actual_handle: handle.0 as usize,
+            }
+            .map_as_wgpu_texture(&label, device, None)
+            .context("Cannot map desktop duplication output to WGPU texture")
+        };
+        let handles = picture.slot_handles()?;
+        // Stands in for the slots wherever only the size matters.
+        let texture = import(handles.first().context("No desktop textures")?)?;
+        let capture = CaptureSource {
+            feed: picture.feed.clone(),
+            slots: handles.iter().map(import).collect::<anyhow::Result<_>>()?,
+        };
+        self.generation = self.capture.generation();
 
         self.resolution = Some(resolution);
         self.invalid = false;
@@ -65,7 +70,7 @@ impl Loader for DesktopDuplicationLoader {
             width,
             height,
             stereo_mode: None,
-            capture: None,
+            capture: Some(capture),
         })
     }
 
@@ -77,8 +82,8 @@ impl Loader for DesktopDuplicationLoader {
         _queue: &Queue,
         _texture: &Texture2D<Bound>,
     ) -> anyhow::Result<()> {
-        let frame = self.capture.acquire()?;
-        if self.current_handle != Some(frame.handle) {
+        self.capture.update()?;
+        if self.generation != self.capture.generation() {
             self.invalid = true;
         }
         Ok(())
@@ -110,7 +115,7 @@ impl DesktopDuplicationLoader {
         Ok(Self {
             screen_index,
             capture: DesktopCapture::new(screen_index as u32)?,
-            current_handle: None,
+            generation: 0,
             resolution: None,
             invalid: false,
         })

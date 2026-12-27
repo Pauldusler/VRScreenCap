@@ -4,7 +4,9 @@
 //! draw the cursor on BGRA8, and the rest of the application expects SDR.
 
 use std::{
+    collections::VecDeque,
     mem::size_of,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -19,7 +21,7 @@ use windows::{
             DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
             DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
         },
-        Foundation::{E_ACCESSDENIED, HANDLE},
+        Foundation::{BOOL, E_ACCESSDENIED, HANDLE},
         Graphics::{
             Direct3D::{
                 Fxc::D3DCompile, ID3DBlob, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_1,
@@ -27,8 +29,9 @@ use windows::{
             },
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-                ID3D11PixelShader, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-                D3D11_BIND_RENDER_TARGET, D3D11_BUFFER_DESC, D3D11_CREATE_DEVICE_FLAG,
+                ID3D11PixelShader, ID3D11Query, ID3D11Texture2D, ID3D11VertexShader,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BUFFER_DESC,
+                D3D11_CREATE_DEVICE_FLAG, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
                 D3D11_RESOURCE_MISC_FLAG, D3D11_RESOURCE_MISC_GDI_COMPATIBLE, D3D11_SDK_VERSION,
                 D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
             },
@@ -57,8 +60,15 @@ use windows::{
     },
 };
 
-/// How long to wait for the very first picture.
+use crate::frame_pacer::{FrameFeed, PacingMode, SlotLease, SlotPool};
+
+/// How long to wait for the very first desktop frame.
 const FIRST_FRAME_TIMEOUT_MS: u32 = 100;
+const FIRST_PICTURE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long the render loop may wait for the GPU to finish a picture.
+const FINISH_TIMEOUT: Duration = Duration::from_millis(1);
+/// One shown, one still read by the GPU, one waiting, one being written.
+const SLOT_COUNT: usize = 4;
 /// Pause between attempts to get a lost duplication back.
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// The user can move the brightness slider at any time, without any signal to us.
@@ -75,30 +85,92 @@ pub struct DesktopCapture {
     /// No picture taken from the current duplication yet.
     fresh: bool,
     picture: Option<Picture>,
+    generation: u64,
     converter: Option<HdrConverter>,
     cursor: Option<Cursor>,
 }
 
-struct Picture {
-    width: u32,
-    height: u32,
+/// The desktop as BGRA8. Slots are never written while they are shown or waiting
+/// to be shown.
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub feed: Arc<FrameFeed>,
     /// The desktop without the cursor.
     clean: ID3D11Texture2D,
     /// The desktop with the cursor, shared with Vulkan.
-    shown: ID3D11Texture2D,
+    slots: Vec<ID3D11Texture2D>,
+    pool: SlotPool,
+    /// Slots the GPU is still drawing into.
+    pending: VecDeque<(ID3D11Query, Arc<SlotLease>)>,
+    /// The newest slot does not show the current desktop yet.
+    changed: bool,
+    drawn_cursor: Option<Option<VisibleCursor>>,
+    published: bool,
+}
+
+impl Picture {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> anyhow::Result<Self> {
+        Ok(Self {
+            width,
+            height,
+            feed: Arc::new(FrameFeed::new(PacingMode::Latest, false)),
+            clean: create_target(device, width, height, Default::default())?,
+            slots: (0..SLOT_COUNT)
+                .map(|_| create_target(device, width, height, D3D11_RESOURCE_MISC_GDI_COMPATIBLE))
+                .collect::<anyhow::Result<_>>()?,
+            pool: SlotPool::new(SLOT_COUNT),
+            pending: VecDeque::new(),
+            changed: true,
+            drawn_cursor: None,
+            published: false,
+        })
+    }
+
+    pub fn slot_handles(&self) -> anyhow::Result<Vec<HANDLE>> {
+        self.slots
+            .iter()
+            .map(|slot| {
+                let resource: IDXGIResource = slot.cast()?;
+                Ok(unsafe { resource.GetSharedHandle() }?)
+            })
+            .collect()
+    }
+
+    /// Hands finished slots to the renderer. Returns whether none is left.
+    fn publish_finished(&mut self, context: &ID3D11DeviceContext) -> anyhow::Result<bool> {
+        while let Some((query, _)) = self.pending.front() {
+            let mut done = BOOL(0);
+            unsafe {
+                context.GetData(
+                    query,
+                    Some(std::ptr::addr_of_mut!(done).cast()),
+                    size_of::<BOOL>() as u32,
+                    0,
+                )
+            }?;
+            if !done.as_bool() {
+                return Ok(false);
+            }
+            if let Some((_, slot)) = self.pending.pop_front() {
+                self.feed.push(Some(slot));
+                self.published = true;
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VisibleCursor {
+    handle: HCURSOR,
+    x: i32,
+    y: i32,
 }
 
 struct Cursor {
     handle: HCURSOR,
     hotspot: (i32, i32),
-}
-
-/// Always BGRA8.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CapturedFrame {
-    pub handle: HANDLE,
-    pub width: u32,
-    pub height: u32,
 }
 
 impl DesktopCapture {
@@ -134,6 +206,7 @@ impl DesktopCapture {
             last_attempt: Instant::now(),
             fresh: true,
             picture: None,
+            generation: 0,
             converter: None,
             cursor: None,
         };
@@ -168,10 +241,10 @@ impl DesktopCapture {
         })
     }
 
-    /// Updates the picture without waiting for a new frame. While Windows
-    /// withholds the desktop (mode switch, secure desktop) the last one stays.
+    /// Publishes the newest picture, if there is a new one. While
+    /// Windows withholds the desktop (mode switch, secure desktop) the last one stays.
     #[cfg_attr(feature = "profiling", profiling::function)]
-    pub fn acquire(&mut self) -> anyhow::Result<CapturedFrame> {
+    pub fn update(&mut self) -> anyhow::Result<()> {
         if self.duplication.is_none() && self.last_attempt.elapsed() >= RETRY_INTERVAL {
             match self.duplicate() {
                 Ok(()) => log::info!("Desktop duplication is back"),
@@ -188,21 +261,73 @@ impl DesktopCapture {
             unsafe { self.device.GetDeviceRemovedReason() }.context("Capture device lost")?;
         }
 
-        let picture = self.picture.as_ref().context("No desktop frame yet")?;
-        unsafe { self.context.CopyResource(&picture.shown, &picture.clean) };
-        let (shown, width, height) = (picture.shown.clone(), picture.width, picture.height);
-        if let Err(err) = self.draw_cursor(&shown) {
-            // Cursors can vanish at any time, that must not cost us the picture.
-            log::debug!("Cannot draw the cursor: {err}");
+        let cursor = visible_cursor();
+        let Some(picture) = self.picture.as_mut() else {
+            return Ok(());
+        };
+        picture.publish_finished(&self.context)?;
+        if picture.drawn_cursor != Some(cursor) {
+            picture.changed = true;
         }
-        unsafe { self.context.Flush() };
+        if picture.changed {
+            // Without a free slot the headset is behind, the next call tries again.
+            if let Some(slot) = picture.pool.acquire() {
+                let target = picture.slots[slot.index()].clone();
+                unsafe { self.context.CopyResource(&target, &picture.clean) };
+                picture.changed = false;
+                picture.drawn_cursor = Some(cursor);
+                if let Err(err) = self.draw_cursor(&target, cursor) {
+                    // Cursors can vanish at any time, that must not cost us the picture.
+                    log::debug!("Cannot draw the cursor: {err}");
+                }
+                self.finish(slot)?;
+            }
+        }
+        Ok(())
+    }
 
-        let resource: IDXGIResource = shown.cast()?;
-        Ok(CapturedFrame {
-            handle: unsafe { resource.GetSharedHandle() }?,
-            width,
-            height,
-        })
+    /// Like `update`, but returns only once there is a picture to show.
+    pub fn wait_for_picture(&mut self) -> anyhow::Result<&Picture> {
+        let start = Instant::now();
+        loop {
+            self.update()?;
+            if self.picture.as_ref().is_some_and(|p| p.published) {
+                return self.picture.as_ref().context("No desktop frame yet");
+            }
+            if start.elapsed() > FIRST_PICTURE_TIMEOUT {
+                bail!("The first desktop picture takes too long");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Changes whenever the slots of the picture have been replaced.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Submits the drawing into a slot and publishes it as soon as it is done.
+    fn finish(&mut self, slot: Arc<SlotLease>) -> anyhow::Result<()> {
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut query = None;
+        unsafe { self.device.CreateQuery(&desc, Some(&mut query)) }?;
+        let query = query.context("No query created")?;
+        unsafe {
+            self.context.End(&query);
+            self.context.Flush();
+        }
+        let picture = self.picture.as_mut().context("No desktop frame yet")?;
+        picture.pending.push_back((query, slot));
+
+        // Usually done within a fraction of this, which saves a headset frame of latency.
+        let start = Instant::now();
+        while !picture.publish_finished(&self.context)? && start.elapsed() < FINISH_TIMEOUT {
+            std::thread::yield_now();
+        }
+        Ok(())
     }
 
     fn duplicate(&mut self) -> windows::core::Result<()> {
@@ -249,8 +374,9 @@ impl DesktopCapture {
             }
         }
 
-        // Without a present only the cursor has moved.
-        if info.LastPresentTime != 0 || self.fresh {
+        // Without a present only the cursor has moved. The first frame of every
+        // duplication is like that too, but black; the real one follows shortly.
+        if info.LastPresentTime != 0 {
             let frame: ID3D11Texture2D = resource.context("Empty desktop frame")?.cast()?;
             self.store(&frame)?;
             self.fresh = false;
@@ -265,18 +391,12 @@ impl DesktopCapture {
         let (width, height) = (desc.Width, desc.Height);
         let picture = match &mut self.picture {
             Some(picture) if (picture.width, picture.height) == (width, height) => picture,
-            picture => picture.insert(Picture {
-                width,
-                height,
-                clean: create_target(&self.device, width, height, Default::default())?,
-                shown: create_target(
-                    &self.device,
-                    width,
-                    height,
-                    D3D11_RESOURCE_MISC_GDI_COMPATIBLE,
-                )?,
-            }),
+            picture => {
+                self.generation += 1;
+                picture.insert(Picture::new(&self.device, width, height)?)
+            }
         };
+        picture.changed = true;
 
         match desc.Format {
             DXGI_FORMAT_B8G8R8A8_UNORM => unsafe {
@@ -302,22 +422,19 @@ impl DesktopCapture {
         Ok(())
     }
 
-    fn draw_cursor(&mut self, target: &ID3D11Texture2D) -> anyhow::Result<()> {
-        let mut info = CURSORINFO {
-            cbSize: size_of::<CURSORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetCursorInfo(&mut info) }.is_err() || info.flags != CURSOR_SHOWING {
+    fn draw_cursor(
+        &mut self,
+        target: &ID3D11Texture2D,
+        cursor: Option<VisibleCursor>,
+    ) -> anyhow::Result<()> {
+        let Some(VisibleCursor { handle, x, y }) = cursor else {
             return Ok(());
-        }
-        let (x, y) = match &self.cursor {
-            Some(cursor) if cursor.handle == info.hCursor => cursor.hotspot,
+        };
+        let (hotspot_x, hotspot_y) = match &self.cursor {
+            Some(cursor) if cursor.handle == handle => cursor.hotspot,
             _ => {
-                let hotspot = cursor_hotspot(info.hCursor)?;
-                self.cursor = Some(Cursor {
-                    handle: info.hCursor,
-                    hotspot,
-                });
+                let hotspot = cursor_hotspot(handle)?;
+                self.cursor = Some(Cursor { handle, hotspot });
                 hotspot
             }
         };
@@ -328,9 +445,9 @@ impl DesktopCapture {
             let hdc = surface.GetDC(false)?;
             let drawn = DrawIconEx(
                 hdc,
-                info.ptScreenPos.x - origin.left - x,
-                info.ptScreenPos.y - origin.top - y,
-                info.hCursor,
+                x - origin.left - hotspot_x,
+                y - origin.top - hotspot_y,
+                handle,
                 0,
                 0,
                 0,
@@ -491,6 +608,19 @@ fn create_target(
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
         .context("Failed to create a desktop texture")?;
     texture.context("No desktop texture created")
+}
+
+fn visible_cursor() -> Option<VisibleCursor> {
+    let mut info = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetCursorInfo(&mut info) }.ok()?;
+    (info.flags == CURSOR_SHOWING).then_some(VisibleCursor {
+        handle: info.hCursor,
+        x: info.ptScreenPos.x,
+        y: info.ptScreenPos.y,
+    })
 }
 
 fn cursor_hotspot(cursor: HCURSOR) -> anyhow::Result<(i32, i32)> {
@@ -695,30 +825,38 @@ mod tests {
                 }
                 Err(err) => panic!("{err:#}"),
             };
-            let first = capture.acquire().unwrap();
-            assert!(!first.handle.is_invalid());
-            assert_eq!((first.width, first.height), capture.display_size().unwrap());
+            let (width, height, feed) = {
+                let picture = capture.wait_for_picture().unwrap();
+                (picture.width, picture.height, picture.feed.clone())
+            };
+            assert_eq!((width, height), capture.display_size().unwrap());
 
+            // Hold frames like the renderer does: shown and still read by the GPU.
+            let mut held = VecDeque::new();
+            let generation = capture.generation();
             let start = Instant::now();
-            for _ in 0..50 {
-                assert_eq!(capture.acquire().unwrap(), first, "the texture changed");
+            for tick in 0..50 {
+                capture.update().unwrap();
+                held.push_back(feed.tick(tick, 1).expect("no picture"));
+                if held.len() > 2 {
+                    held.pop_front();
+                }
             }
             let per_call = start.elapsed() / 50;
+            assert_eq!(capture.generation(), generation, "the slots were replaced");
             let start = Instant::now();
             let white = sdr_white(&capture.output_desc().unwrap().DeviceName);
             let query = start.elapsed();
 
-            let shown = capture.picture.as_ref().unwrap().shown.clone();
+            let shown = capture.picture.as_ref().unwrap().slots[held[0].index()].clone();
             let pixels = read_pixels(&capture.device, &capture.context, &shown);
             let lit = pixels
                 .iter()
                 .filter(|pixel| pixel[..3].iter().any(|&channel| channel > 8))
                 .count();
             println!(
-                "screen {screen}: BGRA8 {}x{}, HDR {}, SDR white {white:?} (query {query:?}), \
+                "screen {screen}: BGRA8 {width}x{height}, HDR {}, SDR white {white:?} (query {query:?}), \
                  {lit} lit pixels, {per_call:?} per call",
-                first.width,
-                first.height,
                 capture.converter.is_some(),
             );
             assert!(screen > 0 || lit > 0, "the captured desktop is black");

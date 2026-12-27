@@ -49,6 +49,7 @@ vr-screen-cap.exe [OPTIONS]
     --distance=20.0
     --scale=10.0
     --ambient=true
+    --smooth=true
     --no-input=false
     --frame-sync=buffered
     --capture-delay-ms=0
@@ -66,6 +67,9 @@ A json configuration file can be provided and it will be watched for changes, th
     "y_curvature": 0.08
 }
 ```
+
+### Smooth filter
+A 4K screen has about twice as many pixels per direction as the headset can show at the default size. `--smooth=true` (default) averages them, so that text stays calm when you move your head. `--smooth=false` only reads the nearest pixels, which is crisper but shimmers. To compare both, use *Toggle Smooth Filter* in the tray menu.
 
 ### Frame pacing
 The game and the headset run on separate clocks. Even at the same nominal rate they drift apart, which shows up as phases of stutter when the headset reads the shared image just as the game replaces it.

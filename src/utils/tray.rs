@@ -53,6 +53,10 @@ pub(crate) fn build_tray(tray_state: &Arc<Mutex<AppState>>) -> anyhow::Result<Tr
                 "Toggle Ambient Light",
                 &AppCommands::ToggleSettings(ToggleSetting::AmbientLight),
             ),
+            (
+                "Toggle Smooth Filter",
+                &AppCommands::ToggleSettings(ToggleSetting::Smooth),
+            ),
         ],
     )?;
 

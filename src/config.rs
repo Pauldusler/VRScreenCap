@@ -57,6 +57,9 @@ pub struct AppConfig {
     // Wether ambient light should be used, default: false, usage: --ambient=false
     #[clap(short, long, value_parser, default_value_t = true)]
     pub ambient: bool,
+    // Averages the screen where it is shown smaller than it is: calm text instead of shimmering, default: true, usage: --smooth=true
+    #[clap(long, value_parser, default_value_t = true)]
+    pub smooth: bool,
     // Disables all input from controllers, usefull when using hand-tracking mode from Virtual Desktop: false, usage: --no-input=false
     #[clap(short, long, value_parser, default_value_t = false)]
     pub no_input: bool,
@@ -130,6 +133,7 @@ impl Default for AppConfig {
             capture_delay_ms: 0,
             pacing_stats: false,
             ambient: true,
+            smooth: true,
         }
     }
 }

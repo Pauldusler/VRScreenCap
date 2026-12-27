@@ -71,6 +71,44 @@ fn fs_main(in: VertexOutput, @builtin(view_index) view_index: i32) -> @location(
     return textureSample(t_diffuse, s_diffuse, uv_to_stereo_uv(view_index, in.tex_coords));
 }
 
+// Each of the four samples covers a bit more than its quarter of the pixel:
+// 1.0 would be sharpest without gaps, less is calmer. As a power of two: -0.75.
+const SMOOTH_FOOTPRINT: f32 = 0.5946;
+
+fn linear_to_gamma(color: vec3<f32>) -> vec3<f32> {
+    return select(
+        1.055 * pow(color, vec3<f32>(1.0 / 2.4)) - 0.055,
+        color * 12.92,
+        color <= vec3<f32>(0.0031308)
+    );
+}
+
+// For screens prepared by the ScreenFilter: linear light with mipmaps.
+@fragment
+fn smooth_fs_main(in: VertexOutput, @builtin(view_index) view_index: i32) -> @location(0) vec4<f32> {
+    let uv = uv_to_stereo_uv(view_index, in.tex_coords);
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+
+    // Keep the other eye's half of the image out of the averages at the seam.
+    let size = vec2<f32>(textureDimensions(t_diffuse));
+    let texels = max(max(length(dx * size), length(dy * size)) * SMOOTH_FOOTPRINT, 1.0);
+    let border = 0.5 * exp2(ceil(log2(texels))) / size;
+    let stereo = vec2<f32>(screen_params.stereo_x, screen_params.stereo_y);
+    let first = stereo * abs(f32(view_index) - screen_params.eye_offset) / 2.0;
+    let last = first + 1.0 / (1.0 + stereo);
+    let low = first + border;
+    let high = max(last - border, low);
+
+    let gx = dx * SMOOTH_FOOTPRINT;
+    let gy = dy * SMOOTH_FOOTPRINT;
+    let color = textureSampleGrad(t_diffuse, s_diffuse, clamp(uv - 0.125 * dx - 0.375 * dy, low, high), gx, gy).rgb
+        + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv + 0.375 * dx - 0.125 * dy, low, high), gx, gy).rgb
+        + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv - 0.375 * dx + 0.125 * dy, low, high), gx, gy).rgb
+        + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv + 0.125 * dx + 0.375 * dy, low, high), gx, gy).rgb;
+    return vec4<f32>(linear_to_gamma(color / 4.0), 1.0);
+}
+
 @vertex
 fn mv_vs_main(
     model: VertexInput,

@@ -20,6 +20,7 @@ use engine::{
     geometry::{ModelVertex, Vertex},
     input::InputContext,
     screen::Screen,
+    screen_filter::ScreenFilter,
     space::AppSpace,
     swapchain::Swapchain,
     texture::{Bound, RoundRobinTextureBuffer, Texture2D, Unbound},
@@ -279,32 +280,32 @@ fn run(
     ];
     let mut loader_errors = vec![None; loaders.len()];
 
-    let texture_bind_group_layout =
-        wgpu_context
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            multisampled: false,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        // This should match the filterable field of the
-                        // corresponding Texture entry above.
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-                label: Some("texture_bind_group_layout"),
-            });
+    let texture_bind_group_layout_descriptor = wgpu::BindGroupLayoutDescriptor {
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                // This should match the filterable field of the
+                // corresponding Texture entry above.
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+        label: Some("texture_bind_group_layout"),
+    };
+    let texture_bind_group_layout = wgpu_context
+        .device
+        .create_bind_group_layout(&texture_bind_group_layout_descriptor);
 
     let mut screen_texture = loaders
         .last_mut()
@@ -446,6 +447,13 @@ fn run(
                 label: Some("global_uniform_bind_group_layout"),
             });
 
+    let mut screen_filter = ScreenFilter::new(
+        &wgpu_context.device,
+        wgpu_context
+            .device
+            .create_bind_group_layout(&texture_bind_group_layout_descriptor),
+    )?;
+
     let global_uniform_bind_group =
         wgpu_context
             .device
@@ -519,6 +527,32 @@ fn run(
                 fragment: Some(wgpu::FragmentState {
                     module: &screen_shader,
                     entry_point: "fs_main",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SWAPCHAIN_COLOR_FORMAT.to_norm().try_into()?,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: NonZeroU32::new(VIEW_COUNT),
+            });
+
+    let smooth_render_pipeline =
+        wgpu_context
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Smooth Render Pipeline"),
+                layout: Some(&render_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &screen_shader,
+                    entry_point: "vs_main",
+                    buffers: &[ModelVertex::desc()],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &screen_shader,
+                    entry_point: "smooth_fs_main",
                     targets: &[Some(wgpu::ColorTargetState {
                         format: SWAPCHAIN_COLOR_FORMAT.to_norm().try_into()?,
                         blend: Some(wgpu::BlendState::REPLACE),
@@ -958,6 +992,14 @@ fn run(
                 );
                 blit_pass.draw_indexed(0..3, 0, 0..1);
             }
+            let (screen_pipeline, screen_bind_group) = if app_config.smooth {
+                (
+                    &smooth_render_pipeline,
+                    screen_filter.prepare(&wgpu_context.device, &mut encoder, frame_texture)?,
+                )
+            } else {
+                (&screen_render_pipeline, frame_texture.bind_group())
+            };
             {
                 #[cfg(feature = "profiling")]
                 profiling::scope!("Encode Render Pass");
@@ -990,8 +1032,8 @@ fn run(
                 }
 
                 // Render the screen
-                rpass.set_pipeline(&screen_render_pipeline);
-                rpass.set_bind_group(0, frame_texture.bind_group(), &[]);
+                rpass.set_pipeline(screen_pipeline);
+                rpass.set_bind_group(0, screen_bind_group, &[]);
                 rpass.set_bind_group(1, &global_uniform_bind_group, &[]);
                 rpass.set_vertex_buffer(0, screen.mesh.vertex_buffer().slice(..));
                 rpass.set_index_buffer(
@@ -1179,6 +1221,10 @@ fn run(
                         app_config.ambient = !app_config.ambient;
                         screen.change_ambient_mode(app_config.ambient);
                         screen_params_changed = true;
+                    }
+                    ToggleSetting::Smooth => {
+                        app_config.smooth = !app_config.smooth;
+                        log::info!("Smooth filter: {}", app_config.smooth);
                     }
                 },
                 Some(AppCommands::SetStereoMode(stereo_mode)) => {
