@@ -21,6 +21,7 @@ use engine::{
     input::InputContext,
     screen::Screen,
     screen_filter::ScreenFilter,
+    screen_layer::{LayerContent, LayerShape, ScreenLayer, XrLayer},
     space::AppSpace,
     swapchain::Swapchain,
     texture::{Bound, RoundRobinTextureBuffer, Texture2D, Unbound},
@@ -453,6 +454,15 @@ fn run(
             .device
             .create_bind_group_layout(&texture_bind_group_layout_descriptor),
     )?;
+
+    let mut screen_layer = ScreenLayer::new(
+        &wgpu_context.device,
+        &texture_bind_group_layout,
+        xr_context.max_swapchain_size,
+    )?;
+    let mut layer_failed = false;
+    // Headset pixels per unit of tangent, known once the views are located.
+    let mut pixel_density: Option<f32> = None;
 
     let global_uniform_bind_group =
         wgpu_context
@@ -992,13 +1002,53 @@ fn run(
                 );
                 blit_pass.draw_indexed(0..3, 0, 0..1);
             }
-            let (screen_pipeline, screen_bind_group) = if app_config.smooth {
-                (
-                    &smooth_render_pipeline,
-                    screen_filter.prepare(&wgpu_context.device, &mut encoder, frame_texture)?,
-                )
+            let wants_layer = app_config.smooth && app_config.layer && !layer_failed;
+            let mut layer_shape = screen
+                .layer_shape(app_config.x_curvature, app_config.y_curvature)
+                .filter(|shape| {
+                    wants_layer
+                        && (xr_context.cylinder_layers || matches!(shape, LayerShape::Flat { .. }))
+                });
+            if let (Some(shape), Some(pixel_density)) = (&layer_shape, pixel_density) {
+                let drawn = screen_layer.draw(
+                    &xr_session,
+                    &wgpu_context.device,
+                    &mut encoder,
+                    (
+                        frame_texture.texture.width(),
+                        frame_texture.texture.height(),
+                    ),
+                    LayerContent {
+                        mode: &stereo_mode,
+                        view: app_config.view(),
+                        shape,
+                        pixel_density,
+                        frame: captured_slot.as_ref().map(Arc::downgrade),
+                    },
+                    |encoder| screen_filter.prepare(&wgpu_context.device, encoder, frame_texture),
+                );
+                match drawn {
+                    Ok(true) => {}
+                    Ok(false) => layer_shape = None,
+                    Err(err) => {
+                        log::error!("Cannot use a screen layer, drawing the screen: {:#}", err);
+                        layer_failed = true;
+                        layer_shape = None;
+                    }
+                }
             } else {
-                (&screen_render_pipeline, frame_texture.bind_group())
+                layer_shape = None;
+            }
+
+            // Without a layer, the screen becomes part of the eye images.
+            let screen_source = if layer_shape.is_some() {
+                None
+            } else if app_config.smooth {
+                let mipmaps =
+                    screen_filter.prepare(&wgpu_context.device, &mut encoder, frame_texture)?;
+                Some((&smooth_render_pipeline, &mipmaps.all_levels))
+            } else {
+                Some((&screen_render_pipeline, frame_texture.bind_group()))
             };
             {
                 #[cfg(feature = "profiling")]
@@ -1032,15 +1082,17 @@ fn run(
                 }
 
                 // Render the screen
-                rpass.set_pipeline(screen_pipeline);
-                rpass.set_bind_group(0, screen_bind_group, &[]);
-                rpass.set_bind_group(1, &global_uniform_bind_group, &[]);
-                rpass.set_vertex_buffer(0, screen.mesh.vertex_buffer().slice(..));
-                rpass.set_index_buffer(
-                    screen.mesh.index_buffer().slice(..),
-                    wgpu::IndexFormat::Uint32,
-                );
-                rpass.draw_indexed(0..screen.mesh.indices(), 0, 0..1);
+                if let Some((pipeline, bind_group)) = screen_source {
+                    rpass.set_pipeline(pipeline);
+                    rpass.set_bind_group(0, bind_group, &[]);
+                    rpass.set_bind_group(1, &global_uniform_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, screen.mesh.vertex_buffer().slice(..));
+                    rpass.set_index_buffer(
+                        screen.mesh.index_buffer().slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    rpass.draw_indexed(0..screen.mesh.indices(), 0, 0..1);
+                }
             }
 
             if screen.ambient_enabled {
@@ -1070,6 +1122,11 @@ fn run(
                 )?
             };
 
+            if let Some(view) = views.first() {
+                let width = view.fov.angle_right.tan() - view.fov.angle_left.tan();
+                pixel_density = Some(resolution.width as f32 / width);
+            }
+
             upload_camera_uniforms(
                 &views,
                 &mut cameras,
@@ -1097,9 +1154,19 @@ fn run(
                 profiling::scope!("Release Swapchain");
 
                 color_swapchain.release_image()?;
+                screen_layer.release()?;
             }
 
-            end_framestream(
+            let layer_eyes = screen_layer.eyes();
+            let layers: Vec<_> = layer_shape
+                .iter()
+                .flat_map(|shape| {
+                    layer_eyes
+                        .iter()
+                        .map(|eye| XrLayer::new(eye, shape, app_space.space()))
+                })
+                .collect();
+            let shown = end_framestream(
                 #[cfg(feature = "profiling")]
                 &time,
                 FrameStreamEndInfo {
@@ -1110,8 +1177,13 @@ fn run(
                     xr_space: app_space.space(),
                     views: &views,
                     color_swapchain,
+                    screen_layers: &layers,
                 },
             );
+            if !shown && !layers.is_empty() {
+                log::error!("The VR runtime rejects the screen layer, drawing the screen");
+                layer_failed = true;
+            }
 
             //XR Input processing
             if input_context.is_some() {
@@ -1226,6 +1298,11 @@ fn run(
                         app_config.smooth = !app_config.smooth;
                         log::info!("Smooth filter: {}", app_config.smooth);
                     }
+                    ToggleSetting::Layer => {
+                        app_config.layer = !app_config.layer;
+                        layer_failed = false;
+                        log::info!("Screen layer: {}", app_config.layer);
+                    }
                 },
                 Some(AppCommands::SetStereoMode(stereo_mode)) => {
                     default_stereo_mode = stereo_mode.clone();
@@ -1265,6 +1342,10 @@ fn run(
         profiling::finish_frame!();
     }
 
+    screen_layer.clear(&wgpu_context.device);
+    if let Some((swapchain, _)) = swapchain {
+        swapchain.destroy(&wgpu_context.device);
+    }
     Ok(())
 }
 
@@ -1288,11 +1369,13 @@ struct FrameStreamEndInfo<'a> {
     xr_space: &'a openxr::Space,
     views: &'a [openxr::View],
     color_swapchain: &'a Swapchain,
+    /// Shown in front of the eye images.
+    screen_layers: &'a [XrLayer<'a>],
 }
 fn end_framestream(
     #[cfg(feature = "profiling")] frame_begin_instant: &std::time::Instant,
     frame_stream_end_info: FrameStreamEndInfo<'_>,
-) {
+) -> bool {
     let FrameStreamEndInfo {
         xr_frame_state,
         resolution,
@@ -1301,6 +1384,7 @@ fn end_framestream(
         xr_space,
         views,
         color_swapchain,
+        screen_layers,
     } = frame_stream_end_info;
 
     log::trace!("End frame stream");
@@ -1335,15 +1419,21 @@ fn end_framestream(
             format!("Predicted: {predicted_display_time_nanos}, PredictionLatency: {prediction_latentcy}").as_str()
         );
 
-        if let Err(err) = frame_stream.end(
+        let projection = openxr::CompositionLayerProjection::new()
+            .space(xr_space)
+            .views(&proj_views);
+        let mut layers: Vec<&openxr::CompositionLayerBase<openxr::Vulkan>> = vec![&projection];
+        layers.extend(screen_layers.iter().map(XrLayer::base));
+
+        let result = frame_stream.end(
             xr_frame_state.predicted_display_time,
             xr_context.blend_mode,
-            &[&openxr::CompositionLayerProjection::new()
-                .space(xr_space)
-                .views(&proj_views)],
-        ) {
+            &layers,
+        );
+        if let Err(err) = &result {
             log::error!("Failed to end frame stream: {}", err);
-        };
+        }
+        result.is_ok()
     }
 }
 

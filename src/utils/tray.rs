@@ -57,6 +57,10 @@ pub(crate) fn build_tray(tray_state: &Arc<Mutex<AppState>>) -> anyhow::Result<Tr
                 "Toggle Smooth Filter",
                 &AppCommands::ToggleSettings(ToggleSetting::Smooth),
             ),
+            (
+                "Toggle Sharp Layer",
+                &AppCommands::ToggleSettings(ToggleSetting::Layer),
+            ),
         ],
     )?;
 

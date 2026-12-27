@@ -22,6 +22,7 @@ pub(crate) enum ToggleSetting {
     SwapEyes,
     AmbientLight,
     Smooth,
+    Layer,
 }
 
 pub(crate) struct AppContext {

@@ -21,6 +21,14 @@ pub struct ScreenParamsUniform {
     stereo_y: f32,
 }
 
+/// How the eyes find their parts of the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenView {
+    pub swap_eyes: bool,
+    pub flip_x: bool,
+    pub flip_y: bool,
+}
+
 #[derive(ValueEnum, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum FrameSync {
@@ -60,6 +68,9 @@ pub struct AppConfig {
     // Averages the screen where it is shown smaller than it is: calm text instead of shimmering, default: true, usage: --smooth=true
     #[clap(long, value_parser, default_value_t = true)]
     pub smooth: bool,
+    // Hands the screen to the VR runtime as a layer of its own, which is sharper; needs smooth, default: true, usage: --layer=true
+    #[clap(long, value_parser, default_value_t = true)]
+    pub layer: bool,
     // Disables all input from controllers, usefull when using hand-tracking mode from Virtual Desktop: false, usage: --no-input=false
     #[clap(short, long, value_parser, default_value_t = false)]
     pub no_input: bool,
@@ -78,6 +89,14 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn view(&self) -> ScreenView {
+        ScreenView {
+            swap_eyes: self.swap_eyes,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+        }
+    }
+
     #[cfg_attr(feature = "profiling", profiling::function)]
     pub fn uniform(
         &self,
@@ -134,6 +153,7 @@ impl Default for AppConfig {
             pacing_stats: false,
             ambient: true,
             smooth: true,
+            layer: true,
         }
     }
 }

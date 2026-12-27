@@ -24,12 +24,20 @@ pub struct ScreenFilter {
     chain: Option<MipChain>,
 }
 
-struct MipChain {
+/// The screen in halving sizes, holding linear light.
+pub struct MipChain {
     size: (u32, u32),
     levels: Vec<wgpu::TextureView>,
     /// Each level as the source of the next one.
-    level_bind_groups: Vec<wgpu::BindGroup>,
-    all_levels: wgpu::BindGroup,
+    pub level_bind_groups: Vec<wgpu::BindGroup>,
+    /// For `smooth_fs_main`.
+    pub all_levels: wgpu::BindGroup,
+}
+
+impl MipChain {
+    pub fn level_count(size: (u32, u32)) -> u32 {
+        (size.0.min(size.1).max(1).ilog2() + 1).min(MAX_LEVELS)
+    }
 }
 
 impl ScreenFilter {
@@ -83,15 +91,14 @@ impl ScreenFilter {
         })
     }
 
-    /// Records the averaging of `source`. The result is to be drawn with
-    /// `smooth_fs_main` and stays valid until the next call.
+    /// Records the averaging of `source`. The result stays valid until the next call.
     #[cfg_attr(feature = "profiling", profiling::function)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         source: &Texture2D<Bound>,
-    ) -> anyhow::Result<&wgpu::BindGroup> {
+    ) -> anyhow::Result<&MipChain> {
         let size = (source.texture.width(), source.texture.height());
         if self.chain.as_ref().map(|chain| chain.size) != Some(size) {
             self.chain = Some(self.create_chain(device, size)?);
@@ -121,11 +128,11 @@ impl ScreenFilter {
             pass.set_bind_group(0, source, &[]);
             pass.draw(0..3, 0..1);
         }
-        Ok(&chain.all_levels)
+        Ok(chain)
     }
 
     fn create_chain(&self, device: &wgpu::Device, size: (u32, u32)) -> anyhow::Result<MipChain> {
-        let level_count = (size.0.min(size.1).max(1).ilog2() + 1).min(MAX_LEVELS);
+        let level_count = MipChain::level_count(size);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Screen Mipmaps"),
             size: wgpu::Extent3d {
@@ -175,7 +182,7 @@ impl ScreenFilter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::num::NonZeroU32;
 
     use wgpu::util::DeviceExt;
@@ -190,18 +197,44 @@ mod tests {
     const IMAGE_SIZE: u32 = 250;
 
     /// Draws a flat screen for both eyes, like the render loop does.
-    struct Renderer {
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        filter: ScreenFilter,
-        source: Texture2D<Bound>,
+    pub struct Renderer {
+        pub device: wgpu::Device,
+        pub queue: wgpu::Queue,
+        pub filter: ScreenFilter,
+        pub source: Texture2D<Bound>,
         params_layout: wgpu::BindGroupLayout,
         plain: wgpu::RenderPipeline,
         smooth: wgpu::RenderPipeline,
     }
 
     impl Renderer {
-        fn new(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Self {
+        pub fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+            let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty,
+                count: None,
+            };
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[
+                    entry(
+                        0,
+                        wgpu::BindingType::Texture {
+                            multisampled: false,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        },
+                    ),
+                    entry(
+                        1,
+                        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ),
+                ],
+            })
+        }
+
+        pub fn new(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Self {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::VULKAN,
                 ..Default::default()
@@ -226,28 +259,6 @@ mod tests {
                 ty,
                 count: None,
             };
-            let texture_layout = || {
-                let fragment = wgpu::ShaderStages::FRAGMENT;
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: None,
-                    entries: &[
-                        entry(
-                            0,
-                            wgpu::BindingType::Texture {
-                                multisampled: false,
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            },
-                            fragment,
-                        ),
-                        entry(
-                            1,
-                            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            fragment,
-                        ),
-                    ],
-                })
-            };
             let uniform = wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -258,7 +269,7 @@ mod tests {
                 entries: &[0, 1, 2]
                     .map(|binding| entry(binding, uniform, wgpu::ShaderStages::VERTEX_FRAGMENT)),
             });
-            let layout = texture_layout();
+            let layout = Self::texture_layout(&device);
 
             let pixels: Vec<u8> = (0..width * height)
                 .flat_map(|index| {
@@ -335,7 +346,7 @@ mod tests {
             Self {
                 plain: pipeline("fs_main"),
                 smooth: pipeline("smooth_fs_main"),
-                filter: ScreenFilter::new(&device, texture_layout()).unwrap(),
+                filter: ScreenFilter::new(&device, Self::texture_layout(&device)).unwrap(),
                 source,
                 params_layout,
                 device,
@@ -425,9 +436,11 @@ mod tests {
             let (pipeline, texture) = if smooth {
                 (
                     &self.smooth,
-                    self.filter
+                    &self
+                        .filter
                         .prepare(device, &mut encoder, &self.source)
-                        .unwrap(),
+                        .unwrap()
+                        .all_levels,
                 )
             } else {
                 (&self.plain, self.source.bind_group())

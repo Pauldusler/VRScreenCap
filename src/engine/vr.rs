@@ -24,6 +24,9 @@ pub struct OpenXRContext {
     pub props: openxr::InstanceProperties,
     pub system: openxr::SystemId,
     pub blend_mode: openxr::EnvironmentBlendMode,
+    /// The runtime can show curved layers.
+    pub cylinder_layers: bool,
+    pub max_swapchain_size: (u32, u32),
 }
 
 pub const VIEW_TYPE: openxr::ViewConfigurationType = openxr::ViewConfigurationType::PRIMARY_STEREO;
@@ -56,6 +59,8 @@ pub fn enable_xr_runtime(app_state: &Mutex<AppState>) -> anyhow::Result<OpenXRCo
 
     let mut enabled_extensions = openxr::ExtensionSet::default();
     enabled_extensions.khr_vulkan_enable2 = true;
+    enabled_extensions.khr_composition_layer_cylinder =
+        available_extensions.khr_composition_layer_cylinder;
 
     #[cfg(target_os = "android")]
     {
@@ -121,12 +126,19 @@ pub fn enable_xr_runtime(app_state: &Mutex<AppState>) -> anyhow::Result<OpenXRCo
         blend_mode
     );
 
+    let graphics = instance.system_properties(system)?.graphics_properties;
+
     Ok(OpenXRContext {
         entry,
         instance,
         props,
         system,
         blend_mode,
+        cylinder_layers: enabled_extensions.khr_composition_layer_cylinder,
+        max_swapchain_size: (
+            graphics.max_swapchain_image_width,
+            graphics.max_swapchain_image_height,
+        ),
     })
 }
 

@@ -34,3 +34,57 @@ fn copy_fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 fn halve_fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(textureSampleLevel(t_source, s_source, in.tex_coords, 0.0).rgb, 1.0);
 }
+
+struct ResizeParams {
+    // Source rectangle in texture coordinates; a negative scale mirrors it.
+    origin: vec2<f32>,
+    scale: vec2<f32>,
+    target_size: vec2<f32>,
+    padding: vec2<f32>,
+};
+
+@group(1) @binding(0)
+var<uniform> resize: ResizeParams;
+
+// Lanczos with two lobes: averages without blurring more than necessary.
+fn lanczos(distance: f32) -> f32 {
+    let x = abs(distance) * 3.14159265;
+    if x < 0.001 {
+        return 1.0;
+    }
+    if x >= 6.2831853 {
+        return 0.0;
+    }
+    return 2.0 * sin(x) * sin(x / 2.0) / (x * x);
+}
+
+// Shrinks the rectangle to the target, by a factor of up to about two.
+@fragment
+fn resize_fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let source_size = vec2<f32>(textureDimensions(t_source));
+    let corner_a = resize.origin * source_size;
+    let corner_b = (resize.origin + resize.scale) * source_size;
+    let first = vec2<i32>(round(min(corner_a, corner_b)));
+    let last = max(vec2<i32>(round(max(corner_a, corner_b))) - 1, first);
+    let center = (resize.origin + resize.scale * in.clip_position.xy / resize.target_size) * source_size;
+    let factor = max(abs(resize.scale) * source_size / resize.target_size, vec2<f32>(1.0));
+
+    if all(factor < vec2<f32>(1.001)) {
+        let texel = clamp(vec2<i32>(floor(center)), first, last);
+        return vec4<f32>(textureLoad(t_source, texel, 0).rgb, 1.0);
+    }
+
+    let low = vec2<i32>(ceil(center - 2.0 * factor - 0.5));
+    let high = vec2<i32>(floor(center + 2.0 * factor - 0.5));
+    var sum = vec4<f32>(0.0);
+    for (var y = low.y; y <= high.y; y++) {
+        let weight_y = lanczos((f32(y) + 0.5 - center.y) / factor.y);
+        for (var x = low.x; x <= high.x; x++) {
+            let weight = weight_y * lanczos((f32(x) + 0.5 - center.x) / factor.x);
+            // Stays inside the rectangle: the other eye may be next to it.
+            let texel = clamp(vec2<i32>(x, y), first, last);
+            sum += vec4<f32>(textureLoad(t_source, texel, 0).rgb, 1.0) * weight;
+        }
+    }
+    return vec4<f32>(clamp(sum.rgb / sum.a, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}

@@ -1,6 +1,6 @@
 use cgmath::Zero;
 
-use super::{entity::Entity, geometry::Mesh};
+use super::{entity::Entity, geometry::Mesh, screen_layer::LayerShape};
 
 pub struct Screen {
     pub mesh: Mesh,
@@ -69,6 +69,16 @@ impl Screen {
     pub fn change_distance(&mut self, distance: f32) {
         self.entity.position.z = distance;
         self.entity.update_matrices(&[]);
+    }
+
+    pub fn layer_shape(&self, x_curvature: f32, y_curvature: f32) -> Option<LayerShape> {
+        LayerShape::new(
+            -self.entity.position.z,
+            self.scale,
+            self.scale / self.aspect_ratio,
+            x_curvature,
+            y_curvature,
+        )
     }
 
     #[cfg_attr(feature = "profiling", profiling::function)]

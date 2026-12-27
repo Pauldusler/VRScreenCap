@@ -76,6 +76,17 @@ impl Swapchain {
         })
     }
 
+    /// The runtime destroys the images, so wgpu has to let go of them first.
+    pub fn destroy(self, device: &Device) {
+        let Self {
+            internal_swapchain,
+            textures,
+        } = self;
+        drop(textures);
+        device.poll(wgpu::Maintain::Wait);
+        drop(internal_swapchain);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.textures.is_empty()
     }
