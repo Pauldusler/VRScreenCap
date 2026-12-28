@@ -348,12 +348,7 @@ impl DesktopCapture {
         };
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
-        let result = unsafe {
-            // Frames are kept until here so that Windows can collect updates meanwhile.
-            // Fails when none is held.
-            let _ = duplication.ReleaseFrame();
-            duplication.AcquireNextFrame(timeout, &mut info, &mut resource)
-        };
+        let result = unsafe { duplication.AcquireNextFrame(timeout, &mut info, &mut resource) };
         match result.map_err(|err| (err.code(), err)) {
             Ok(()) => {}
             Err((DXGI_ERROR_WAIT_TIMEOUT, _)) => return Ok(()),
@@ -376,12 +371,21 @@ impl DesktopCapture {
 
         // Without a present only the cursor has moved. The first frame of every
         // duplication is like that too, but black; the real one follows shortly.
-        if info.LastPresentTime != 0 {
-            let frame: ID3D11Texture2D = resource.context("Empty desktop frame")?.cast()?;
-            self.store(&frame)?;
-            self.fresh = false;
+        let stored = if info.LastPresentTime != 0 {
+            resource
+                .context("Empty desktop frame")
+                .and_then(|resource| Ok(resource.cast()?))
+                .and_then(|frame| self.store(&frame))
+                .map(|()| self.fresh = false)
+        } else {
+            Ok(())
+        };
+        // At once: Windows only prepares the next one afterwards. Released right before
+        // asking for it, every other headset frame got nothing new.
+        if let Err(err) = unsafe { duplication.ReleaseFrame() } {
+            log::debug!("Cannot release the desktop frame: {err}");
         }
-        Ok(())
+        stored
     }
 
     fn store(&mut self, frame: &ID3D11Texture2D) -> anyhow::Result<()> {
@@ -861,5 +865,120 @@ mod tests {
             );
             assert!(screen > 0 || lit > 0, "the captured desktop is black");
         }
+    }
+
+    /// A small window that changes a little with every picture of the monitor.
+    fn animate(stop: Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<u32> {
+        use windows::{
+            core::w,
+            Win32::{
+                Foundation::{COLORREF, RECT},
+                Graphics::{
+                    Dwm::DwmFlush,
+                    Gdi::{CreateSolidBrush, FillRect, GetDC, ReleaseDC},
+                },
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
+                    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+                },
+            },
+        };
+        std::thread::spawn(move || unsafe {
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("STATIC"),
+                None,
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                120,
+                120,
+                None,
+                None,
+                None,
+                None,
+            );
+            let area = RECT {
+                left: 0,
+                top: 0,
+                right: 120,
+                bottom: 120,
+            };
+            let mut count = 0;
+            let mut message = MSG::default();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                let context = GetDC(window);
+                let brush = CreateSolidBrush(COLORREF(0x202020 + 0x010101 * (count % 8)));
+                FillRect(context, &area, brush);
+                DeleteObject(brush);
+                ReleaseDC(window, context);
+                let _ = DwmFlush();
+                count += 1;
+            }
+            let _ = DestroyWindow(window);
+            count
+        })
+    }
+
+    /// How many of the headset's pictures show something new, on a desktop that
+    /// changes all the time.
+    /// `cargo test --release -- --ignored --nocapture new_pictures`
+    #[test]
+    #[ignore]
+    fn rate_of_new_pictures() {
+        super::super::desktop_duplication_loader::set_process_dpi_awareness();
+        const TIME: Duration = Duration::from_secs(3);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let animation = animate(stop.clone());
+        let start = Instant::now();
+        for rate in [72.0, 90.0, 120.0] {
+            let mut capture = DesktopCapture::new(0).unwrap();
+            capture.wait_for_picture().unwrap();
+            let feed = capture.picture.as_ref().unwrap().feed.clone();
+            let (mut new, mut in_a_row, mut longest) = (0, 0, 0);
+            let (mut shown, mut before) = (VecDeque::new(), usize::MAX);
+            let mut times = vec![];
+            let begin = Instant::now();
+            let count = (TIME.as_secs_f64() * rate) as u32;
+            for tick in 0..count {
+                let due = begin + Duration::from_secs_f64(f64::from(tick) / rate);
+                while Instant::now() < due {
+                    std::thread::yield_now();
+                }
+                let call = Instant::now();
+                capture.update().unwrap();
+                times.push(call.elapsed());
+                let slot = feed.tick(tick.into(), 1).unwrap();
+                if slot.index() == before {
+                    in_a_row += 1;
+                } else {
+                    new += 1;
+                    in_a_row = 0;
+                }
+                longest = longest.max(in_a_row);
+                before = slot.index();
+                shown.push_back(slot);
+                if shown.len() > 2 {
+                    shown.pop_front();
+                }
+            }
+            times.sort();
+            println!(
+                "{rate} Hz: {:.1} new per second, at most {longest} repeats, call median {:?}, 99 % {:?}",
+                f64::from(new) / TIME.as_secs_f64(),
+                times[times.len() / 2],
+                times[times.len() * 99 / 100],
+            );
+            assert!(f64::from(new) > 0.95 * f64::from(count), "{new} of {count}");
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        println!(
+            "the window changed {:.1} times per second",
+            f64::from(animation.join().unwrap()) / elapsed
+        );
     }
 }
