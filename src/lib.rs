@@ -14,7 +14,9 @@ use ::windows::Win32::{
 use anyhow::Context;
 
 use clap::Parser;
-use config::{AppConfig, TemporalBlurParams};
+use config::{AppConfig, ScreenSettings, TemporalBlurParams};
+#[cfg(target_os = "windows")]
+use engine::overlay_layer::OverlayLayer;
 use engine::{
     camera::{Camera, CameraUniform},
     geometry::{ModelVertex, Vertex},
@@ -31,6 +33,7 @@ use engine::{
 use frame_pacer::FrameFeed;
 use loaders::{blank_loader::BlankLoader, CaptureSource, Loader, StereoMode};
 use log::error;
+use settings::Settings;
 use utils::commands::AppState;
 
 use std::{
@@ -51,6 +54,9 @@ mod conversions;
 mod engine;
 mod frame_pacer;
 mod loaders;
+#[cfg(target_os = "windows")]
+mod overlay;
+mod settings;
 mod utils;
 
 #[macro_use]
@@ -75,6 +81,9 @@ impl BoundCapture {
     }
 }
 
+/// Without changes for this long, the screen layer gets images of the right size.
+const SETTLE_TIME: std::time::Duration = std::time::Duration::from_millis(300);
+
 const AMBIENT_BLUR_BASE_RES: u32 = 16;
 const AMBIENT_BLUR_TEMPORAL_SAMPLES: u32 = 16;
 #[cfg(feature = "dhat-heap")]
@@ -85,6 +94,11 @@ pub fn launch() {
     #[cfg(not(target_os = "android"))]
     if let Err(err) = utils::logging::setup_logging() {
         log::error!("Failed to setup logging: {}", err);
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(process) = AppConfig::parse().wait_for_process {
+        utils::elevation::wait_for_process(process);
     }
 
     try_elevate_priority();
@@ -134,6 +148,15 @@ pub fn launch() {
 
     let mut config_context = config::ConfigContext::try_setup().unwrap_or(None);
 
+    #[cfg(target_os = "windows")]
+    let overlay = match overlay::Overlay::start() {
+        Ok(overlay) => Some(overlay),
+        Err(err) => {
+            log::error!("The overlay is not available: {err:#}");
+            None
+        }
+    };
+
     log::info!("Finished initial setup, running main loop");
 
     if let Err(err) = run(
@@ -141,6 +164,8 @@ pub fn launch() {
         &wgpu_context,
         &app.state,
         &mut config_context,
+        #[cfg(target_os = "windows")]
+        overlay.as_ref(),
     ) {
         log::error!("VRScreenCap closed unexpectedly with an error: {}", err);
     }
@@ -233,6 +258,7 @@ fn run(
     wgpu_context: &WgpuContext,
     app_state: &Arc<Mutex<AppState>>,
     config: &mut Option<ConfigContext>,
+    #[cfg(target_os = "windows")] overlay: Option<&overlay::Overlay>,
 ) -> anyhow::Result<()> {
     // Load the shaders from disk
     let screen_shader = wgpu_context
@@ -246,7 +272,6 @@ fn run(
     // let wgpu define it.
 
     let mut stereo_mode = StereoMode::Mono;
-    let mut default_stereo_mode = StereoMode::Mono; // Not configurable for now
     let mut current_loader = None;
 
     let mut app_config = match config {
@@ -256,6 +281,11 @@ fn run(
         }) => config.clone(),
         _ => AppConfig::parse(),
     };
+    let mut settings_file = Settings::load(AppConfig::parse().config_file.is_some());
+    settings_file.apply(&mut app_config);
+    let mut default_stereo_mode = settings_file.desktop_stereo_mode();
+    // Once the headset shows something.
+    let mut hint_due = !settings_file.overlay_was_opened();
 
     let mut loaders: Vec<Box<dyn Loader>> = vec![
         #[cfg(target_os = "windows")]
@@ -650,6 +680,9 @@ fn run(
 
     // Create a room-scale reference space
     let mut app_space = AppSpace::new(&xr_session)?;
+    #[cfg(target_os = "windows")]
+    let mut overlay_layer =
+        overlay.map(|overlay| OverlayLayer::new(overlay, &xr_session, wgpu_context));
     let mut event_storage = openxr::EventDataBuffer::new();
     let mut session_running = false;
     let mut swapchain = None;
@@ -659,6 +692,9 @@ fn run(
     let mut recenter_request = None;
     let mut last_invalidation_check = std::time::Instant::now();
     let mut last_upgrade_check = std::time::Instant::now();
+    // The user is dragging a slider, or changed something at this time.
+    let mut still_changing = false;
+    let mut last_change: Option<std::time::Instant> = None;
     let mut input_context = match app_config.no_input {
         false => InputContext::init(&xr_context.instance)
             .map(Some)
@@ -690,6 +726,134 @@ fn run(
 
         let time = std::time::Instant::now();
 
+        #[cfg(target_os = "windows")]
+        if let Some(overlay) = &mut overlay_layer {
+            overlay.update();
+        }
+
+        // Non-XR Input processing
+        {
+            #[cfg(feature = "profiling")]
+            profiling::scope!("Interface input update logic");
+            let mut commands: Vec<AppCommands> = app_state
+                .lock()
+                .ok()
+                .context("Cannot get lock on app state")?
+                .message
+                .take()
+                .into_iter()
+                .cloned()
+                .collect();
+            #[cfg(target_os = "windows")]
+            commands.extend(overlay.iter().flat_map(|overlay| overlay.commands()));
+
+            for command in commands {
+                let settings = app_config.settings();
+                let changed = match command {
+                    AppCommands::Quit => {
+                        log::info!("Qutting app manually...");
+                        break 'render_loop;
+                    }
+                    AppCommands::Reload => {
+                        current_loader = None;
+                        // Give the screen layer another chance, too.
+                        layer_failed = false;
+                        None
+                    }
+                    AppCommands::Recenter(horizon_locked) => {
+                        recenter_request = Some(RecenterRequest {
+                            horizon_locked,
+                            delay: 0,
+                        });
+                        None
+                    }
+                    AppCommands::ToggleSettings(setting) => Some(match setting {
+                        ToggleSetting::SwapEyes => ScreenSettings {
+                            swap_eyes: !settings.swap_eyes,
+                            ..settings
+                        },
+                        ToggleSetting::FlipX => ScreenSettings {
+                            flip_x: !settings.flip_x,
+                            ..settings
+                        },
+                        ToggleSetting::FlipY => ScreenSettings {
+                            flip_y: !settings.flip_y,
+                            ..settings
+                        },
+                        ToggleSetting::AmbientLight => ScreenSettings {
+                            ambient: !settings.ambient,
+                            ..settings
+                        },
+                    }),
+                    AppCommands::ApplySettings { settings, changing } => {
+                        still_changing = changing;
+                        last_change = Some(time);
+                        Some(settings)
+                    }
+                    AppCommands::ResetSettings => {
+                        app_config.set_settings(AppConfig::default().settings());
+                        settings_file.reset_screen();
+                        if default_stereo_mode != StereoMode::Mono {
+                            default_stereo_mode = StereoMode::Mono;
+                            screen_invalidated = true;
+                        }
+                        // Already in place, but still to be passed on.
+                        Some(app_config.settings())
+                    }
+                    AppCommands::SetStereoMode(stereo_mode) => {
+                        default_stereo_mode = stereo_mode;
+                        settings_file.change_desktop_stereo_mode(stereo_mode);
+                        screen_invalidated = true;
+                        None
+                    }
+                    #[cfg(target_os = "windows")]
+                    AppCommands::ToggleOverlay => {
+                        if let Some(overlay) = overlay {
+                            overlay.toggle();
+                        }
+                        None
+                    }
+                    #[cfg(target_os = "windows")]
+                    AppCommands::RestartAsAdmin => {
+                        utils::elevation::restart_as_admin(app_state);
+                        None
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    _ => None,
+                };
+                if let Some(new) = changed {
+                    // Not what it was before a reset.
+                    let before = app_config.settings();
+                    app_config.change_settings(new, stereo_mode);
+                    settings_file.change_screen(before, app_config.settings());
+                    screen.apply(&app_config);
+                    screen_params_changed = true;
+                }
+            }
+
+            #[cfg(target_os = "windows")]
+            if let Some(overlay) = overlay {
+                if overlay.is_open() {
+                    settings_file.set_overlay_was_opened();
+                    hint_due = false;
+                }
+                let source = match current_loader {
+                    Some(0) => overlay::Source::Katanga,
+                    Some(1) => overlay::Source::Desktop,
+                    _ => overlay::Source::Nothing,
+                };
+                overlay.show(overlay::PanelState {
+                    settings: app_config.settings(),
+                    source,
+                    stereo_mode: if source == overlay::Source::Katanga {
+                        stereo_mode
+                    } else {
+                        default_stereo_mode
+                    },
+                });
+            }
+        }
+
         // Try to upgrade the loader to one that has higher priority
         if current_loader.is_none() || time.duration_since(last_upgrade_check).as_secs() > 10 {
             #[cfg(feature = "profiling")]
@@ -701,7 +865,7 @@ fn run(
                 wgpu_context,
                 current_loader,
             ) {
-                let mode = mode.unwrap_or(default_stereo_mode.clone());
+                let mode = mode.unwrap_or(default_stereo_mode);
                 capture =
                     source.map(|s| BoundCapture::new(s, wgpu_context, &texture_bind_group_layout));
                 screen_texture = texture.bind_to_context(wgpu_context, &texture_bind_group_layout);
@@ -757,7 +921,7 @@ fn run(
                 .unwrap_or_default();
 
             if let Some((texture, aspect, mode, loader, source)) = new_loader {
-                let mode = mode.unwrap_or(default_stereo_mode.clone());
+                let mode = mode.unwrap_or(default_stereo_mode);
                 capture =
                     source.map(|s| BoundCapture::new(s, wgpu_context, &texture_bind_group_layout));
                 screen_texture = texture.bind_to_context(wgpu_context, &texture_bind_group_layout);
@@ -852,6 +1016,10 @@ fn run(
                     log::info!("Reference space change pending, recentering XR space");
                     //Reset XR space to follow runtime
                     reset_app_space(&mut app_space, &xr_session, input_context.as_mut())?;
+                    #[cfg(target_os = "windows")]
+                    if let Some(overlay) = &mut overlay_layer {
+                        overlay.place_again();
+                    }
                 }
                 _ => {}
             }
@@ -1023,6 +1191,8 @@ fn run(
                         view: app_config.view(),
                         shape,
                         pixel_density,
+                        keep_images: still_changing
+                            || last_change.is_some_and(|last| last.elapsed() < SETTLE_TIME),
                         frame: captured_slot.as_ref().map(Arc::downgrade),
                     },
                     |encoder| screen_filter.prepare(&wgpu_context.device, encoder, frame_texture),
@@ -1095,6 +1265,16 @@ fn run(
                 }
             }
 
+            #[cfg(target_os = "windows")]
+            let overlay_shown = overlay_layer.as_mut().is_some_and(|overlay| {
+                overlay.draw(&wgpu_context.queue, &mut encoder, || {
+                    app_space.view_space().locate(
+                        app_space.reference_space(),
+                        xr_frame_state.predicted_display_time,
+                    )
+                })
+            });
+
             if screen.ambient_enabled {
                 upload_blur_uniforms(
                     &ambient_texture,
@@ -1155,10 +1335,14 @@ fn run(
 
                 color_swapchain.release_image()?;
                 screen_layer.release()?;
+                #[cfg(target_os = "windows")]
+                if let Some(overlay) = &mut overlay_layer {
+                    overlay.release();
+                }
             }
 
             let layer_eyes = screen_layer.eyes();
-            let layers: Vec<_> = layer_shape
+            let screen_layers: Vec<_> = layer_shape
                 .iter()
                 .flat_map(|shape| {
                     layer_eyes
@@ -1166,6 +1350,16 @@ fn run(
                         .map(|eye| XrLayer::new(eye, shape, app_space.space()))
                 })
                 .collect();
+            let has_screen_layer = !screen_layers.is_empty();
+            #[cfg(target_os = "windows")]
+            let overlay_layers = overlay_layer
+                .as_ref()
+                .filter(|_| overlay_shown)
+                .map(|overlay| overlay.layers(app_space.reference_space()))
+                .unwrap_or_default();
+            #[cfg(not(target_os = "windows"))]
+            let overlay_layers = vec![];
+            let layers: Vec<_> = screen_layers.into_iter().chain(overlay_layers).collect();
             let shown = end_framestream(
                 #[cfg(feature = "profiling")]
                 &time,
@@ -1177,10 +1371,30 @@ fn run(
                     xr_space: app_space.space(),
                     views: &views,
                     color_swapchain,
-                    screen_layers: &layers,
+                    layers: &layers,
                 },
             );
-            if !shown && !layers.is_empty() {
+            drop(layers);
+            #[cfg(target_os = "windows")]
+            if let Some(overlay) = overlay.filter(|_| shown && hint_due) {
+                hint_due = false;
+                overlay.show_hint();
+            }
+            // If a frame with the overlay is rejected, try without it first.
+            #[cfg(target_os = "windows")]
+            let has_screen_layer = match overlay_layer.as_mut().filter(|_| overlay_shown) {
+                Some(overlay) if shown => {
+                    overlay.shown();
+                    has_screen_layer
+                }
+                Some(overlay) => {
+                    log::error!("The VR runtime rejects the overlay, closing it");
+                    overlay.reject();
+                    false
+                }
+                None => has_screen_layer,
+            };
+            if !shown && has_screen_layer {
                 log::error!("The VR runtime rejects the screen layer, drawing the screen");
                 layer_failed = true;
             }
@@ -1240,78 +1454,6 @@ fn run(
             }
         }
 
-        // Non-XR Input processing
-        {
-            #[cfg(feature = "profiling")]
-            profiling::scope!("Interface input update logic");
-            match app_state
-                .lock()
-                .ok()
-                .context("Cannot get lock on app state")?
-                .message
-                .take()
-            {
-                Some(AppCommands::Quit) => {
-                    log::info!("Qutting app manually...");
-                    break 'render_loop;
-                }
-                Some(AppCommands::Reload) => {
-                    current_loader = None;
-                }
-                Some(AppCommands::Recenter(horizon_locked)) => {
-                    recenter_request = Some(RecenterRequest {
-                        horizon_locked: *horizon_locked,
-                        delay: 0,
-                    });
-                }
-                Some(AppCommands::ToggleSettings(setting)) => match setting {
-                    ToggleSetting::SwapEyes => {
-                        app_config.swap_eyes = !app_config.swap_eyes;
-                        screen_params_changed = true;
-                    }
-                    ToggleSetting::FlipX => {
-                        app_config.flip_x = !app_config.flip_x;
-                        match stereo_mode {
-                            StereoMode::Sbs | StereoMode::FullSbs => {
-                                app_config.swap_eyes = !app_config.swap_eyes;
-                            }
-                            _ => {}
-                        }
-                        screen_params_changed = true;
-                    }
-                    ToggleSetting::FlipY => {
-                        app_config.flip_y = !app_config.flip_y;
-                        match stereo_mode {
-                            StereoMode::Tab | StereoMode::FullTab => {
-                                app_config.swap_eyes = !app_config.swap_eyes;
-                            }
-                            _ => {}
-                        }
-                        screen_params_changed = true;
-                    }
-                    ToggleSetting::AmbientLight => {
-                        app_config.ambient = !app_config.ambient;
-                        screen.change_ambient_mode(app_config.ambient);
-                        screen_params_changed = true;
-                    }
-                    ToggleSetting::Smooth => {
-                        app_config.smooth = !app_config.smooth;
-                        log::info!("Smooth filter: {}", app_config.smooth);
-                    }
-                    ToggleSetting::Layer => {
-                        app_config.layer = !app_config.layer;
-                        layer_failed = false;
-                        log::info!("Screen layer: {}", app_config.layer);
-                    }
-                },
-                Some(AppCommands::SetStereoMode(stereo_mode)) => {
-                    default_stereo_mode = stereo_mode.clone();
-                    screen_invalidated = true;
-                }
-                _ => {}
-            }
-        }
-
         if let Some(ConfigContext {
             config_notifier: Some(config_receiver),
             ..
@@ -1329,9 +1471,7 @@ fn run(
                 if config_changed {
                     if let Some(new_params) = config.last_config.clone() {
                         app_config = new_params;
-                        screen.change_scale(app_config.scale);
-                        screen.change_distance(-app_config.distance);
-                        screen.change_ambient_mode(app_config.ambient);
+                        screen.apply(&app_config);
                         screen_params_changed = true;
                     }
                 }
@@ -1343,6 +1483,10 @@ fn run(
     }
 
     screen_layer.clear(&wgpu_context.device);
+    #[cfg(target_os = "windows")]
+    if let Some(overlay) = &mut overlay_layer {
+        overlay.clear(&wgpu_context.device);
+    }
     if let Some((swapchain, _)) = swapchain {
         swapchain.destroy(&wgpu_context.device);
     }
@@ -1370,7 +1514,7 @@ struct FrameStreamEndInfo<'a> {
     views: &'a [openxr::View],
     color_swapchain: &'a Swapchain,
     /// Shown in front of the eye images.
-    screen_layers: &'a [XrLayer<'a>],
+    layers: &'a [XrLayer<'a>],
 }
 fn end_framestream(
     #[cfg(feature = "profiling")] frame_begin_instant: &std::time::Instant,
@@ -1384,7 +1528,7 @@ fn end_framestream(
         xr_space,
         views,
         color_swapchain,
-        screen_layers,
+        layers: front_layers,
     } = frame_stream_end_info;
 
     log::trace!("End frame stream");
@@ -1423,7 +1567,7 @@ fn end_framestream(
             .space(xr_space)
             .views(&proj_views);
         let mut layers: Vec<&openxr::CompositionLayerBase<openxr::Vulkan>> = vec![&projection];
-        layers.extend(screen_layers.iter().map(XrLayer::base));
+        layers.extend(front_layers.iter().map(XrLayer::base));
 
         let result = frame_stream.end(
             xr_frame_state.predicted_display_time,

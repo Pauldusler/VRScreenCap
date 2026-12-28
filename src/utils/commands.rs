@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use tray_item::TrayItem;
 
-use crate::loaders::StereoMode;
+use crate::{config::ScreenSettings, loaders::StereoMode};
 
 use super::tray;
 
@@ -13,6 +13,14 @@ pub(crate) enum AppCommands {
     Recenter(bool),
     ToggleSettings(ToggleSetting),
     SetStereoMode(StereoMode),
+    ToggleOverlay,
+    /// `changing` means that more of them follow, as while dragging a slider.
+    ApplySettings {
+        settings: ScreenSettings,
+        changing: bool,
+    },
+    ResetSettings,
+    RestartAsAdmin,
 }
 
 #[derive(Clone)]
@@ -21,8 +29,6 @@ pub(crate) enum ToggleSetting {
     FlipY,
     SwapEyes,
     AmbientLight,
-    Smooth,
-    Layer,
 }
 
 pub(crate) struct AppContext {

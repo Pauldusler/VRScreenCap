@@ -35,6 +35,18 @@ if (!process.CloseMainWindow() || !process.WaitForExit(5000))
 ```
 
 
+## Settings in the headset
+Press **Ctrl+F9** while playing, or choose *Open Overlay* in the tray menu. A panel with a mouse pointer of its own appears where you look, and the game does not get the mouse until you close it with **Ctrl+F9**, **Esc** or the X. Until you have opened it for the first time, VRScreenCap shows the hotkey for a few seconds after the start.
+
+Changes from the panel and from the tray menu are saved in `%LOCALAPPDATA%\VRScreenCap\settings.json` and apply to all games. Launch parameters take precedence over them. With `--config-file`, only that file counts and changes last until VRScreenCap is closed. *Default settings* in the panel forgets everything you changed.
+
+Good to know:
+- If only the game runs as administrator, Windows does not let VRScreenCap use the mouse. The panel then offers to restart VRScreenCap as administrator with **Ctrl+F10**; the tray menu can do the same.
+- Games that read the mouse with DirectInput or in the background may still react to it.
+- The panel closes by itself if nobody can see it, for example because you took the headset off.
+
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg)](https://slint.dev)
+
 ## Launch Parameters
 
 VR-Screen-Cap offers a few configuration launch parameters (all of them are optional):
@@ -59,7 +71,7 @@ vr-screen-cap.exe [OPTIONS]
 ```
 Where every distance is in meters. The effects of horizontal and vertical curvature are summed together, with a curvature of 1.0 the center of the screen will be bent inwards of about half its size.
 
-A json configuration file can be provided and it will be watched for changes, the structure of the json config is similar to the launch parameters:
+You normally do not need this, because changes made in the headset are saved automatically. A json configuration file can be provided and it will be watched for changes, the structure of the json config is similar to the launch parameters:
 ```json
 {
     "distance" : 20.0,
@@ -70,10 +82,10 @@ A json configuration file can be provided and it will be watched for changes, th
 ```
 
 ### Smooth filter
-A 4K screen has about twice as many pixels per direction as the headset can show at the default size. `--smooth=true` (default) averages them, so that text stays calm when you move your head. `--smooth=false` only reads the nearest pixels, which is crisper but shimmers. To compare both, use *Toggle Smooth Filter* in the tray menu.
+A 4K screen has about twice as many pixels per direction as the headset can show at the default size. `--smooth=true` (default) averages them, so that text stays calm when you move your head. `--smooth=false` only reads the nearest pixels, which is crisper but shimmers.
 
 ### Sharp layer
-With `--layer=true` (default) the screen is handed to the VR runtime as a layer of its own, which resamples it once instead of twice and keeps text sharper. A layer has no vertical curvature. VRScreenCap draws the screen itself, as with `--layer=false`, if the runtime has no curved layers, if `--smooth=false` is set or if the horizontal curvature is negative. *Toggle Sharp Layer* in the tray menu switches between both.
+With `--layer=true` (default) the screen is handed to the VR runtime as a layer of its own, which resamples it once instead of twice and keeps text sharper. A layer has no vertical curvature. VRScreenCap draws the screen itself, as with `--layer=false`, if the runtime has no curved layers, if `--smooth=false` is set or if the horizontal curvature is negative. If the runtime rejected the layer, *Reload Screen* in the tray menu tries it again.
 
 The headset has fewer pixels than a 4K desktop at the default size. For more detail, make the screen appear larger with a lower `--distance` or a higher `--scale`.
 

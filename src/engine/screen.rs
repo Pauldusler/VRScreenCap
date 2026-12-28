@@ -1,5 +1,7 @@
 use cgmath::Zero;
 
+use crate::config::AppConfig;
+
 use super::{entity::Entity, geometry::Mesh, screen_layer::LayerShape};
 
 pub struct Screen {
@@ -69,6 +71,12 @@ impl Screen {
     pub fn change_distance(&mut self, distance: f32) {
         self.entity.position.z = distance;
         self.entity.update_matrices(&[]);
+    }
+
+    pub fn apply(&mut self, config: &AppConfig) {
+        self.change_scale(config.scale);
+        self.change_distance(-config.distance);
+        self.change_ambient_mode(config.ambient);
     }
 
     pub fn layer_shape(&self, x_curvature: f32, y_curvature: f32) -> Option<LayerShape> {

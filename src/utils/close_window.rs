@@ -16,9 +16,9 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-            ShowWindow, MSG, SW_SHOWNOACTIVATE, WM_CLOSE, WNDCLASSW, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_POPUP,
+            ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+            GetMessageW, RegisterClassW, ShowWindow, MSG, MSGFLT_ALLOW, SW_SHOWNOACTIVATE,
+            WM_CLOSE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -74,6 +74,10 @@ fn create() -> anyhow::Result<HWND> {
     };
     if window.0 == 0 {
         return Err(windows::core::Error::from_win32()).context("Cannot create the close window");
+    }
+    // Also for programs without administrator rights if we have them.
+    if let Err(err) = unsafe { ChangeWindowMessageFilterEx(window, WM_CLOSE, MSGFLT_ALLOW, None) } {
+        log::warn!("Only administrators can close VRScreenCap gracefully: {err}");
     }
     unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
     Ok(window)

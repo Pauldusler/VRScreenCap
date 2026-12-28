@@ -1,6 +1,8 @@
 #[cfg(target_os = "windows")]
 pub mod close_window;
 pub mod commands;
+#[cfg(target_os = "windows")]
+pub mod elevation;
 pub mod external_texture;
 #[cfg(not(target_os = "android"))]
 pub mod logging;

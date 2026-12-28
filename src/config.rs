@@ -29,6 +29,18 @@ pub struct ScreenView {
     pub flip_y: bool,
 }
 
+/// What can be changed while running.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenSettings {
+    pub distance: f32,
+    pub scale: f32,
+    pub x_curvature: f32,
+    pub swap_eyes: bool,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub ambient: bool,
+}
+
 #[derive(ValueEnum, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum FrameSync {
@@ -86,9 +98,59 @@ pub struct AppConfig {
     // Configuration file to watch for live changes, usage: --config-file=config.json
     #[clap(short, long, value_parser)]
     pub config_file: Option<String>,
+    // Set by a restart: the process that has to end first
+    #[clap(long, hide = true)]
+    #[serde(skip)]
+    pub wait_for_process: Option<u32>,
 }
 
 impl AppConfig {
+    pub fn settings(&self) -> ScreenSettings {
+        ScreenSettings {
+            distance: self.distance,
+            scale: self.scale,
+            x_curvature: self.x_curvature,
+            swap_eyes: self.swap_eyes,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+            ambient: self.ambient,
+        }
+    }
+
+    /// Mirroring a screen that carries both eyes next to each other in that direction
+    /// also exchanges them, which is made up for here.
+    pub fn change_settings(&mut self, new: ScreenSettings, stereo_mode: StereoMode) {
+        let flips = match stereo_mode {
+            StereoMode::Mono => false,
+            StereoMode::Sbs | StereoMode::FullSbs => new.flip_x != self.flip_x,
+            StereoMode::Tab | StereoMode::FullTab => new.flip_y != self.flip_y,
+        };
+        self.set_settings(ScreenSettings {
+            swap_eyes: new.swap_eyes != flips,
+            ..new
+        });
+    }
+
+    /// Takes them over as they are.
+    pub fn set_settings(&mut self, new: ScreenSettings) {
+        let ScreenSettings {
+            distance,
+            scale,
+            x_curvature,
+            swap_eyes,
+            flip_x,
+            flip_y,
+            ambient,
+        } = new;
+        self.distance = distance;
+        self.scale = scale;
+        self.x_curvature = x_curvature;
+        self.swap_eyes = swap_eyes;
+        self.flip_x = flip_x;
+        self.flip_y = flip_y;
+        self.ambient = ambient;
+    }
+
     pub fn view(&self) -> ScreenView {
         ScreenView {
             swap_eyes: self.swap_eyes,
@@ -147,6 +209,7 @@ impl Default for AppConfig {
             distance: 20.0,
             scale: 40.0,
             config_file: None,
+            wait_for_process: None,
             no_input: false,
             frame_sync: FrameSync::Buffered,
             capture_delay_ms: 0,
@@ -238,6 +301,24 @@ impl ConfigContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flipping_keeps_the_eyes_apart() {
+        let mut config = AppConfig::default();
+        let flip = |config: &AppConfig| ScreenSettings {
+            flip_x: !config.flip_x,
+            distance: 7.0,
+            ..config.settings()
+        };
+        config.change_settings(flip(&config), StereoMode::FullSbs);
+        assert!(config.flip_x && !config.swap_eyes && config.distance == 7.0);
+        config.change_settings(flip(&config), StereoMode::FullSbs);
+        assert!(!config.flip_x && config.swap_eyes);
+        config.change_settings(flip(&config), StereoMode::FullTab);
+        assert!(config.flip_x && config.swap_eyes);
+        config.set_settings(AppConfig::default().settings());
+        assert_eq!(config.settings(), AppConfig::default().settings());
+    }
 
     #[test]
     fn frame_sync_options_match_between_arguments_and_file() {

@@ -17,7 +17,7 @@ use crate::{
 
 use super::{formats::InternalColorFormat, screen_filter::MipChain, texture::map_texture_usage};
 
-const FORMAT: InternalColorFormat = InternalColorFormat::Bgra8UnormSrgb;
+pub(super) const FORMAT: InternalColorFormat = InternalColorFormat::Bgra8UnormSrgb;
 /// Screen pixels per headset pixel that the layer keeps. The runtime averages
 /// them with the mipmaps, more would only get blurred again.
 const OVERSAMPLING: f32 = 2.0;
@@ -157,6 +157,11 @@ impl LayerLayout {
         })
     }
 
+    /// Still shows the same parts of the same source, just more or less sharp.
+    fn differs_only_in_size(&self, other: &Self) -> bool {
+        self.eyes == other.eyes && self.rects == other.rects
+    }
+
     fn level_size(&self, level: u32) -> (u32, u32) {
         ((self.size.0 >> level).max(1), (self.size.1 >> level).max(1))
     }
@@ -282,8 +287,8 @@ impl LayerPainter {
     }
 }
 
-fn create_views(texture: &wgpu::Texture, layout: &LayerLayout) -> Vec<wgpu::TextureView> {
-    (0..layout.levels)
+pub(super) fn create_views(texture: &wgpu::Texture, levels: u32) -> Vec<wgpu::TextureView> {
+    (0..levels)
         .map(|level| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some("Screen Layer View"),
@@ -293,6 +298,77 @@ fn create_views(texture: &wgpu::Texture, layout: &LayerLayout) -> Vec<wgpu::Text
             })
         })
         .collect()
+}
+
+/// A swapchain for a layer and, for each of its images, one view per mipmap level.
+pub(super) fn create_layer_images(
+    session: &openxr::Session<openxr::Vulkan>,
+    device: &wgpu::Device,
+    (width, height): (u32, u32),
+    levels: u32,
+) -> anyhow::Result<(
+    openxr::Swapchain<openxr::Vulkan>,
+    Vec<Vec<wgpu::TextureView>>,
+)> {
+    let vk_format: vk::Format = FORMAT.try_into()?;
+    let swapchain = session
+        .create_swapchain(&openxr::SwapchainCreateInfo {
+            create_flags: openxr::SwapchainCreateFlags::EMPTY,
+            usage_flags: openxr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                | openxr::SwapchainUsageFlags::SAMPLED,
+            format: vk_format.as_raw() as _,
+            sample_count: 1,
+            width,
+            height,
+            face_count: 1,
+            array_size: 1,
+            mip_count: levels,
+        })
+        .context("Cannot create the layer swapchain")?;
+
+    let format: wgpu::TextureFormat = FORMAT.try_into()?;
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let views: Vec<_> = swapchain
+        .enumerate_images()?
+        .into_iter()
+        .map(|image| {
+            let texture = vulkan_image_to_texture(
+                device,
+                vk::Image::from_raw(image),
+                wgpu::TextureDescriptor {
+                    label: Some("Screen Layer"),
+                    size,
+                    mip_level_count: levels,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                },
+                wgpu_hal::TextureDescriptor {
+                    label: Some("Screen Layer"),
+                    size,
+                    mip_level_count: levels,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: map_texture_usage(usage, format.into()),
+                    memory_flags: wgpu_hal::MemoryFlags::empty(),
+                    view_formats: vec![],
+                },
+                // The image belongs to the runtime, wgpu must not destroy it.
+                Some(Box::new(())),
+            );
+            create_views(&texture, levels)
+        })
+        .collect();
+    ensure!(!views.is_empty(), "No layer images");
+    Ok((swapchain, views))
 }
 
 /// One eye's images. Not one array for both eyes, because wgpu 0.17 cannot draw
@@ -308,6 +384,7 @@ struct EyeImages {
 
 struct LayerImages {
     layout: LayerLayout,
+    source_size: (u32, u32),
     eyes: Vec<EyeImages>,
     /// The frame that was drawn last, if it can be recognized.
     content: Option<Weak<SlotLease>>,
@@ -326,6 +403,8 @@ pub struct LayerContent<'a> {
     pub shape: &'a LayerShape,
     /// Headset pixels per unit of tangent.
     pub pixel_density: f32,
+    /// The shape is about to change again. Keep the images, replacing them takes time.
+    pub keep_images: bool,
     /// Identifies the frame. Without it, the layer is redrawn every time.
     pub frame: Option<Weak<SlotLease>>,
 }
@@ -366,9 +445,15 @@ impl ScreenLayer {
         ) else {
             return Ok(false);
         };
-        if self.images.as_ref().map(|images| images.layout) != Some(layout) {
+        let fits = self.images.as_ref().is_some_and(|images| {
+            images.layout == layout
+                || (content.keep_images
+                    && images.source_size == source_size
+                    && images.layout.differs_only_in_size(&layout))
+        });
+        if !fits {
             self.clear(device);
-            self.images = Some(self.create_images(session, device, layout)?);
+            self.images = Some(self.create_images(session, device, layout, source_size)?);
         }
         let images = self.images.as_mut().context("No layer images")?;
 
@@ -443,6 +528,7 @@ impl ScreenLayer {
         session: &openxr::Session<openxr::Vulkan>,
         device: &wgpu::Device,
         layout: LayerLayout,
+        source_size: (u32, u32),
     ) -> anyhow::Result<LayerImages> {
         log::info!("Creating a screen layer: {:?}", layout);
         Ok(LayerImages {
@@ -450,6 +536,7 @@ impl ScreenLayer {
                 .map(|eye| self.create_eye(session, device, &layout, eye))
                 .collect::<anyhow::Result<_>>()?,
             layout,
+            source_size,
             content: None,
         })
     }
@@ -461,66 +548,7 @@ impl ScreenLayer {
         layout: &LayerLayout,
         eye: usize,
     ) -> anyhow::Result<EyeImages> {
-        let (width, height) = layout.size;
-        let vk_format: vk::Format = FORMAT.try_into()?;
-        let swapchain = session
-            .create_swapchain(&openxr::SwapchainCreateInfo {
-                create_flags: openxr::SwapchainCreateFlags::EMPTY,
-                usage_flags: openxr::SwapchainUsageFlags::COLOR_ATTACHMENT
-                    | openxr::SwapchainUsageFlags::SAMPLED,
-                format: vk_format.as_raw() as _,
-                sample_count: 1,
-                width,
-                height,
-                face_count: 1,
-                array_size: 1,
-                mip_count: layout.levels,
-            })
-            .context("Cannot create the layer swapchain")?;
-
-        let format: wgpu::TextureFormat = FORMAT.try_into()?;
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let views: Vec<_> = swapchain
-            .enumerate_images()?
-            .into_iter()
-            .map(|image| {
-                let texture = vulkan_image_to_texture(
-                    device,
-                    vk::Image::from_raw(image),
-                    wgpu::TextureDescriptor {
-                        label: Some("Screen Layer"),
-                        size,
-                        mip_level_count: layout.levels,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage,
-                        view_formats: &[],
-                    },
-                    wgpu_hal::TextureDescriptor {
-                        label: Some("Screen Layer"),
-                        size,
-                        mip_level_count: layout.levels,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage: map_texture_usage(usage, format.into()),
-                        memory_flags: wgpu_hal::MemoryFlags::empty(),
-                        view_formats: vec![],
-                    },
-                    // The image belongs to the runtime, wgpu must not destroy it.
-                    Some(Box::new(())),
-                );
-                create_views(&texture, layout)
-            })
-            .collect();
-        ensure!(!views.is_empty(), "No layer images");
-
+        let (swapchain, views) = create_layer_images(session, device, layout.size, layout.levels)?;
         Ok(EyeImages {
             params: self.painter.create_params(device, layout, eye),
             views,
@@ -642,7 +670,7 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let views = create_views(&texture, layout);
+        let views = create_views(&texture, layout.levels);
         let bytes_per_row = (width * 4 + 255) / 256 * 256;
         let result = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -718,6 +746,22 @@ mod tests {
         assert_eq!((large.size, large.eyes), ((2688, 1504), 1));
         let stereo = layout((7680, 2160), StereoMode::FullSbs, VIEW, 4000.0);
         assert_eq!((stereo.size, stereo.eyes), ((3840, 2160), 2));
+    }
+
+    #[test]
+    fn images_are_kept_while_the_size_changes() {
+        let size = (7680, 2160);
+        let before = layout(size, StereoMode::FullSbs, VIEW, 1350.0);
+        let smaller = layout(size, StereoMode::FullSbs, VIEW, 700.0);
+        assert_ne!(before, smaller);
+        assert!(before.differs_only_in_size(&smaller));
+        let swapped = ScreenView {
+            swap_eyes: true,
+            ..VIEW
+        };
+        let swapped = layout(size, StereoMode::FullSbs, swapped, 1350.0);
+        assert!(!before.differs_only_in_size(&swapped));
+        assert!(!before.differs_only_in_size(&layout(size, StereoMode::Mono, VIEW, 1350.0)));
     }
 
     #[test]
@@ -814,7 +858,11 @@ mod tests {
             ((7680, 2160), StereoMode::FullSbs),
         ] {
             let layout = layout(source, mode, VIEW, 1350.0);
-            layer.images = Some(layer.create_images(&session, device, layout).unwrap());
+            layer.images = Some(
+                layer
+                    .create_images(&session, device, layout, source)
+                    .unwrap(),
+            );
             let images = layer.images.as_ref().unwrap();
             println!("{:?}: {} images", layout, images.eyes[0].views.len());
             layer.clear(device);

@@ -53,14 +53,6 @@ pub(crate) fn build_tray(tray_state: &Arc<Mutex<AppState>>) -> anyhow::Result<Tr
                 "Toggle Ambient Light",
                 &AppCommands::ToggleSettings(ToggleSetting::AmbientLight),
             ),
-            (
-                "Toggle Smooth Filter",
-                &AppCommands::ToggleSettings(ToggleSetting::Smooth),
-            ),
-            (
-                "Toggle Sharp Layer",
-                &AppCommands::ToggleSettings(ToggleSetting::Layer),
-            ),
         ],
     )?;
 
@@ -82,12 +74,22 @@ pub(crate) fn build_tray(tray_state: &Arc<Mutex<AppState>>) -> anyhow::Result<Tr
         tray_state,
         &mut tray,
         &[
+            ("Open Overlay (Ctrl+F9)", &AppCommands::ToggleOverlay),
             ("Reload Screen", &AppCommands::Reload),
             ("Recenter", &AppCommands::Recenter(true)),
             ("Recenter w/ Pitch", &AppCommands::Recenter(false)),
-            ("Quit", &AppCommands::Quit),
         ],
     )?;
+    #[cfg(target_os = "windows")]
+    if !super::elevation::is_elevated() {
+        add_tray_message_sender(
+            tray_state,
+            &mut tray,
+            "Restart as Administrator",
+            &AppCommands::RestartAsAdmin,
+        )?;
+    }
+    add_tray_message_sender(tray_state, &mut tray, "Quit", &AppCommands::Quit)?;
 
     Ok(tray)
 }

@@ -6,6 +6,8 @@ pub mod formats;
 pub mod geometry;
 pub mod input;
 pub mod jitter;
+#[cfg(target_os = "windows")]
+pub mod overlay_layer;
 pub mod screen;
 pub mod screen_filter;
 pub mod screen_layer;

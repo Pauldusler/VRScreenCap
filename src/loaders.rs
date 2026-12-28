@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use wgpu::{CommandEncoder, Device, Instance, Queue};
 
 use crate::{
@@ -38,7 +39,8 @@ pub struct CaptureSource {
 }
 
 #[allow(unused)]
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum StereoMode {
     Mono,
     Sbs,

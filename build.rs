@@ -14,6 +14,7 @@ fn main() -> io::Result<()> {
                 // This path can be absolute, or relative to your crate root.
                 .set_icon_with_id("assets/icon.ico", "tray-icon")
                 .compile()?;
+            slint_build::compile("ui/overlay.slint").map_err(io::Error::other)?;
         }
     }
 
