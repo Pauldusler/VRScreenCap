@@ -36,6 +36,9 @@ if (!process.CloseMainWindow() || !process.WaitForExit(5000))
     process.Kill();
 ```
 
+### Asking for the refresh rate from another program
+While VRScreenCap runs, other programs should not open an OpenXR session just to find out the refresh rate of the headset, that would take the headset away from it. Send the message registered as `VRScreenCapGetRefreshRate` (`RegisterWindowMessage`) to the window of the class `VRScreenCapCloseWindow` instead. The answer is the refresh rate in millihertz, or 0 if it is not known yet.
+
 
 ## Settings in the headset
 Press **Ctrl+F9** while playing, or choose *Open Overlay* in the tray menu. A panel with a mouse pointer of its own appears where you look, and the game does not get the mouse until you close it with **Ctrl+F9**, **Esc** or the X. Drag it at its title to move it out of the way. VRScreenCap shows the hotkey for a few seconds whenever it or a game starts.

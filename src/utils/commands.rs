@@ -48,6 +48,8 @@ pub(crate) struct AppState {
     pub running: bool,
     /// The main loop has ended or is about to.
     pub quitting: bool,
+    /// Of the headset, in millihertz. 0 until the first frame.
+    pub refresh_rate: u32,
 }
 
 impl AppState {

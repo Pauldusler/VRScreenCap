@@ -4,10 +4,13 @@
 //! a window. .NET only considers visible ones without an owner, which rules out
 //! the window of the tray icon. The one created here counts as visible, but has
 //! no size and appears neither in the taskbar nor in Alt+Tab.
+//!
+//! It also tells other programs the refresh rate of the headset. They would need an
+//! OpenXR session of their own to find out, which takes the headset away from us.
 
 use std::{
     cell::RefCell,
-    sync::{mpsc::channel, Arc, Mutex},
+    sync::{mpsc::channel, Arc, Mutex, OnceLock},
 };
 
 use anyhow::Context;
@@ -17,8 +20,8 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::WindowsAndMessaging::{
             ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-            GetMessageW, RegisterClassW, ShowWindow, MSG, MSGFLT_ALLOW, SW_SHOWNOACTIVATE,
-            WM_CLOSE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            GetMessageW, RegisterClassW, RegisterWindowMessageW, ShowWindow, MSG, MSGFLT_ALLOW,
+            SW_SHOWNOACTIVATE, WM_CLOSE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -29,6 +32,12 @@ use super::{
 };
 
 pub(super) const CLASS: PCWSTR = w!("VRScreenCapCloseWindow");
+
+/// Answered with the refresh rate in millihertz, 0 if it is not known yet.
+fn refresh_rate_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("VRScreenCapGetRefreshRate")) })
+}
 
 thread_local!(static STATE: RefCell<Option<Arc<Mutex<AppState>>>> = RefCell::new(None));
 
@@ -81,10 +90,10 @@ fn create() -> anyhow::Result<HWND> {
         return Err(windows::core::Error::from_win32()).context("Cannot create the close window");
     }
     // Also for programs without administrator rights if we have them.
-    for message in [WM_CLOSE, single_instance::ASK] {
+    for message in [WM_CLOSE, single_instance::ASK, refresh_rate_message()] {
         let allowed = unsafe { ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None) };
         if let Err(err) = allowed {
-            log::warn!("Only administrators can close VRScreenCap gracefully: {err}");
+            log::warn!("Only administrators can send VRScreenCap message {message}: {err}");
         }
     }
     unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
@@ -115,6 +124,15 @@ extern "system" fn window_proc(
         });
         return LRESULT(answer.unwrap_or_default() as isize);
     }
+    // 0 if it could not be registered.
+    if message != 0 && message == refresh_rate_message() {
+        let refresh_rate = STATE.with(|cell| {
+            let state = cell.borrow();
+            let state = state.as_ref()?.lock().ok()?;
+            Some(state.refresh_rate)
+        });
+        return LRESULT(refresh_rate.unwrap_or_default() as isize);
+    }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
@@ -124,16 +142,30 @@ mod tests {
     use windows::Win32::{
         Foundation::RECT,
         UI::WindowsAndMessaging::{
-            FindWindowW, GetWindow, GetWindowRect, IsWindowVisible, SendMessageW, GW_OWNER,
+            FindWindowExW, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+            SendMessageW, GW_OWNER,
         },
     };
 
+    /// Not the one of an instance the user is running, the test would close it.
+    fn own_window() -> HWND {
+        let mut window = HWND(0);
+        loop {
+            window = unsafe { FindWindowExW(None, window, CLASS, None) };
+            assert_ne!(window.0, 0);
+            let mut process = 0;
+            unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+            if process == std::process::id() {
+                return window;
+            }
+        }
+    }
+
     #[test]
-    fn close_message_quits_the_app() {
+    fn answers_other_programs() {
         let state = Arc::new(Mutex::new(AppState::default()));
         open(&state).unwrap();
-        let window = unsafe { FindWindowW(CLASS, None) };
-        assert_ne!(window.0, 0);
+        let window = own_window();
 
         // What .NET requires of a main window.
         assert!(unsafe { IsWindowVisible(window) }.as_bool());
@@ -141,6 +173,12 @@ mod tests {
         let mut area = RECT::default();
         unsafe { GetWindowRect(window, &mut area) }.unwrap();
         assert_eq!((area.right, area.bottom), (area.left, area.top));
+
+        let ask_refresh_rate =
+            || unsafe { SendMessageW(window, refresh_rate_message(), None, None) }.0;
+        assert_eq!(ask_refresh_rate(), 0);
+        state.lock().unwrap().refresh_rate = 90_000;
+        assert_eq!(ask_refresh_rate(), 90_000);
 
         unsafe { SendMessageW(window, WM_CLOSE, None, None) };
         assert!(state.lock().unwrap().quit_requested());

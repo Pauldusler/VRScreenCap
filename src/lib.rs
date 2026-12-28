@@ -710,6 +710,7 @@ fn run(
         overlay.map(|overlay| OverlayLayer::new(overlay, &xr_session, wgpu_context));
     let mut event_storage = openxr::EventDataBuffer::new();
     let mut session_running = false;
+    let mut refresh_rate = 0;
     let mut swapchain = None;
     let mut screen_invalidated = false;
     let mut screen_params_changed = true;
@@ -1087,6 +1088,15 @@ fn run(
 
                 frame_wait.wait()?
             };
+
+            let new_refresh_rate =
+                refresh_rate_millihertz(xr_frame_state.predicted_display_period.as_nanos());
+            if new_refresh_rate != refresh_rate {
+                refresh_rate = new_refresh_rate;
+                if let Ok(mut state) = app_state.lock() {
+                    state.refresh_rate = refresh_rate;
+                }
+            }
 
             // Hand capture slots back that the GPU has finished reading.
             wgpu_context.device.poll(wgpu::Maintain::Poll);
@@ -1537,6 +1547,13 @@ fn run(
     Ok(())
 }
 
+fn refresh_rate_millihertz(display_period_nanos: i64) -> u32 {
+    if display_period_nanos <= 0 {
+        return 0;
+    }
+    (1e12 / display_period_nanos as f64).round() as u32
+}
+
 fn reset_app_space(
     app_space: &mut AppSpace,
     xr_session: &openxr::Session<openxr::Vulkan>,
@@ -1838,6 +1855,16 @@ fn try_loader(
             }
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn refresh_rate_comes_from_the_display_period() {
+        assert_eq!(super::refresh_rate_millihertz(11_111_111), 90_000);
+        assert_eq!(super::refresh_rate_millihertz(8_333_333), 120_000);
+        assert_eq!(super::refresh_rate_millihertz(0), 0);
     }
 }
 
