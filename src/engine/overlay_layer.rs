@@ -270,23 +270,50 @@ impl Images {
     }
 }
 
-/// Where the panel hangs in the room.
+/// Where the panel hangs in the room: around the head and facing it.
 #[derive(Clone, Copy, Debug)]
 struct Placement {
+    head: Vector3<f32>,
+    yaw: Rad<f32>,
+    pitch: Rad<f32>,
     center: Vector3<f32>,
     orientation: Quaternion<f32>,
 }
 
 impl Placement {
+    /// The user cannot move the panel higher or lower. Directly above the head there
+    /// is no left and right.
+    const STEEPEST: f32 = 1.3;
+
     /// In front of the eyes and facing them, but level even if the head is tilted.
     fn new(head: Vector3<f32>, gaze: Quaternion<f32>) -> Self {
         let forward = (gaze * Vector3::new(0.0, 0.0, -1.0)).normalize();
         let yaw = Rad((-forward.x).atan2(-forward.z));
         let pitch = Rad(forward.y.clamp(-1.0, 1.0).asin());
+        Self::at(head, yaw, pitch)
+    }
+
+    fn at(head: Vector3<f32>, yaw: Rad<f32>, pitch: Rad<f32>) -> Self {
+        let orientation = Quaternion::from_angle_y(yaw) * Quaternion::from_angle_x(pitch);
         Self {
-            center: head + forward * DISTANCE,
-            orientation: Quaternion::from_angle_y(yaw) * Quaternion::from_angle_x(pitch),
+            head,
+            yaw,
+            pitch,
+            center: head + orientation * Vector3::new(0.0, 0.0, -DISTANCE),
+            orientation,
         }
+    }
+
+    /// Moves it around the head, by panel units to the right and down.
+    fn moved(self, (x, y): (f32, f32)) -> Self {
+        let angle = |units: f32| units * METERS_PER_UNIT / DISTANCE;
+        // The user may have looked up even further.
+        let steepest = Self::STEEPEST.max(self.pitch.0.abs());
+        let pitch = (self.pitch.0 - angle(y)).clamp(-steepest, steepest);
+        // The circles around the head get smaller towards the top.
+        let circle = pitch.cos().max(Self::STEEPEST.cos());
+        let yaw = self.yaw.0 - angle(x) / circle;
+        Self::at(self.head, Rad(yaw), Rad(pitch))
     }
 
     /// Pose of something centered at a position in panel units.
@@ -460,6 +487,10 @@ impl<'a> OverlayLayer<'a> {
                 Quaternion::new(gaze.w, gaze.x, gaze.y, gaze.z),
             ));
         }
+        let movement = self.overlay.take_movement();
+        if movement != (0.0, 0.0) {
+            self.placement = self.placement.map(|placement| placement.moved(movement));
+        }
         let source = &layers.panel.source;
         if self
             .overlay
@@ -605,6 +636,35 @@ mod tests {
         let front = placed.orientation * Vector3::new(0.0, 0.0, 1.0);
         assert!((placed.center + front * DISTANCE - head).magnitude() < 0.001);
         assert!((placed.orientation * Vector3::new(1.0, 0.0, 0.0)).y.abs() < 0.001);
+    }
+
+    #[test]
+    fn moved_panel_follows_the_mouse_and_faces_the_user() {
+        let head = Vector3::new(1.0, 1.5, 0.0);
+        let faces_head = |placed: &Placement| {
+            let front = placed.orientation * Vector3::new(0.0, 0.0, 1.0);
+            assert!((placed.center + front * DISTANCE - head).magnitude() < 0.001);
+            assert!((placed.orientation * Vector3::new(1.0, 0.0, 0.0)).y.abs() < 0.001);
+        };
+        for pitch in [0.0, 0.8] {
+            let gaze = Quaternion::from_angle_y(Rad(0.5)) * Quaternion::from_angle_x(Rad(pitch));
+            let start = Placement::new(head, gaze);
+            for (movement, x, y) in [((9.0, 0.0), 0.02, 0.0), ((0.0, 9.0), 0.0, -0.02)] {
+                let moved = start.moved(movement);
+                faces_head(&moved);
+                // As far as the pointer would have moved on the panel.
+                let way = start.orientation.conjugate() * (moved.center - start.center);
+                assert!((way.x - x).abs() < 0.0005, "{way:?}");
+                assert!((way.y - y).abs() < 0.0005, "{way:?}");
+            }
+        }
+
+        // Never over the top, and back at once.
+        let ahead = Placement::new(head, Quaternion::new(1.0, 0.0, 0.0, 0.0));
+        let top = ahead.moved((0.0, -100_000.0));
+        faces_head(&top);
+        assert_eq!(top.pitch.0, Placement::STEEPEST);
+        assert!(top.moved((0.0, 90.0)).pitch.0 < top.pitch.0 - 0.09);
     }
 
     #[test]

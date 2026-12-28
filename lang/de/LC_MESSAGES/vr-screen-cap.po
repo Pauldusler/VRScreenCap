@@ -1,0 +1,198 @@
+# German texts of VRScreenCap, for the panel and the tray menu.
+# Every text has to stay on a line of its own.
+msgid ""
+msgstr ""
+"Language: de\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#. Panel
+msgid "Screen"
+msgstr "Leinwand"
+
+msgid "Picture"
+msgstr "Bild"
+
+msgid "System"
+msgstr "System"
+
+msgid "Distance"
+msgstr "Abstand"
+
+msgid "Size"
+msgstr "Größe"
+
+msgid "Curve"
+msgstr "Krümmung"
+
+msgid "{} m"
+msgstr "{} m"
+
+msgid "{} m wide"
+msgstr "{} m breit"
+
+msgid "{} %"
+msgstr "{} %"
+
+msgid "Swap eyes"
+msgstr "Augen tauschen"
+
+msgid "Ambient light"
+msgstr "Umgebungslicht"
+
+msgid "Flip horizontally"
+msgstr "Horizontal spiegeln"
+
+msgid "Flip vertically"
+msgstr "Vertikal spiegeln"
+
+msgid "3D format, set by the game"
+msgstr "3D-Format, vom Spiel vorgegeben"
+
+msgid "3D format of the desktop"
+msgstr "3D-Format des Desktops"
+
+msgid "No picture"
+msgstr "Kein Bild"
+
+msgid "Reload screen"
+msgstr "Leinwand neu laden"
+
+msgid "If the picture is frozen"
+msgstr "Falls das Bild hängt"
+
+msgid "Reload"
+msgstr "Neu laden"
+
+msgid "Default settings"
+msgstr "Standardeinstellungen"
+
+msgid "Screen and picture"
+msgstr "Leinwand und Bild"
+
+msgid "Reset"
+msgstr "Zurücksetzen"
+
+msgid "Language"
+msgstr "Sprache"
+
+msgid "Panel and tray menu"
+msgstr "Panel und Tray-Menü"
+
+msgid "Back"
+msgstr "Zurück"
+
+msgid "Automatic: like Windows"
+msgstr "Automatisch: wie Windows"
+
+msgid "Automatic"
+msgstr "Automatisch"
+
+msgid "Really quit?"
+msgstr "Wirklich beenden?"
+
+msgid "Quit VRScreenCap"
+msgstr "VRScreenCap beenden"
+
+msgid "The game keeps running"
+msgstr "Das Spiel läuft weiter"
+
+msgid "Leaves the virtual screen"
+msgstr "Schließt die virtuelle Leinwand"
+
+msgid "Cancel"
+msgstr "Abbrechen"
+
+msgid "Quit"
+msgstr "Beenden"
+
+msgid "Recenter"
+msgstr "Zentrieren"
+
+msgid "Recenter with tilt"
+msgstr "Mit Neigung zentrieren"
+
+msgid "Ctrl+F9"
+msgstr "Strg+F9"
+
+msgid "Ctrl+F10"
+msgstr "Strg+F10"
+
+msgid "Ctrl+F9 closes"
+msgstr "Strg+F9 schließt"
+
+#. The game runs as administrator
+msgid "This game runs as administrator"
+msgstr "Dieses Spiel läuft als Administrator"
+
+msgid "Windows keeps its mouse away from programs that do not. The settings work once VRScreenCap runs as administrator, too."
+msgstr "Windows gibt die Maus dann nicht an Programme ohne Administratorrechte weiter. Die Einstellungen funktionieren, sobald auch VRScreenCap als Administrator läuft."
+
+msgid "Restart VRScreenCap as administrator"
+msgstr "VRScreenCap als Administrator neu starten"
+
+msgid "Close"
+msgstr "Schließen"
+
+msgid "Windows asks for permission on the desktop, so you may have to lift the headset for a moment."
+msgstr "Windows fragt auf dem Desktop nach der Erlaubnis. Eventuell musst du das Headset dafür kurz anheben."
+
+#. Hint after the start: "Press", the hotkey on a button, "to open the VRScreenCap overlay"
+msgid "Press"
+msgstr "Mit"
+
+msgid "to open the VRScreenCap overlay"
+msgstr "öffnest du das VRScreenCap-Overlay"
+
+msgid "Open the VRScreenCap overlay from the tray icon"
+msgstr "VRScreenCap-Overlay über das Tray-Symbol öffnen"
+
+#. Tray menu
+msgid "Settings"
+msgstr "Einstellungen"
+
+msgid "Swap Eyes"
+msgstr "Augen tauschen"
+
+msgid "Flip X"
+msgstr "Horizontal spiegeln"
+
+msgid "Flip Y"
+msgstr "Vertikal spiegeln"
+
+msgid "Toggle Ambient Light"
+msgstr "Umgebungslicht umschalten"
+
+msgid "Desktop Settings"
+msgstr "Desktop-Einstellungen"
+
+msgid "Mono"
+msgstr "Mono"
+
+msgid "Half-SBS"
+msgstr "Half-SBS"
+
+msgid "Full-SBS"
+msgstr "Full-SBS"
+
+msgid "Half-TAB"
+msgstr "Half-TAB"
+
+msgid "Full-TAB"
+msgstr "Full-TAB"
+
+msgid "Actions"
+msgstr "Aktionen"
+
+msgid "Open Overlay (Ctrl+F9)"
+msgstr "Overlay öffnen (Strg+F9)"
+
+msgid "Reload Screen"
+msgstr "Leinwand neu laden"
+
+msgid "Recenter w/ Pitch"
+msgstr "Mit Neigung zentrieren"
+
+msgid "Restart as Administrator"
+msgstr "Als Administrator neu starten"

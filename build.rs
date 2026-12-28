@@ -14,7 +14,12 @@ fn main() -> io::Result<()> {
                 // This path can be absolute, or relative to your crate root.
                 .set_icon_with_id("assets/icon.ico", "tray-icon")
                 .compile()?;
-            slint_build::compile("ui/overlay.slint").map_err(io::Error::other)?;
+            // The tray menu uses the same translations, and it has no contexts.
+            let config = slint_build::CompilerConfiguration::new()
+                .with_bundled_translations("lang")
+                .with_default_translation_context(slint_build::DefaultTranslationContext::None);
+            slint_build::compile_with_config("ui/overlay.slint", config)
+                .map_err(io::Error::other)?;
         }
     }
 

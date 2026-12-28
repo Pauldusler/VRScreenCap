@@ -11,11 +11,14 @@ use std::{
         mpsc::{channel, Receiver, Sender},
         Arc, Mutex, TryLockError,
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
 
-use crate::{config::ScreenSettings, loaders::StereoMode, utils::commands::AppCommands};
+use crate::{
+    config::ScreenSettings, language::Language, loaders::StereoMode, utils::commands::AppCommands,
+};
 
 use self::input::{MouseEvent, OverlayInput};
 
@@ -26,6 +29,10 @@ mod ui;
 pub const PANEL_SIZE: (f32, f32) = (720.0, 560.0);
 const SCALE: u32 = 2;
 pub const PANEL_PIXELS: (u32, u32) = (PANEL_SIZE.0 as u32 * SCALE, PANEL_SIZE.1 as u32 * SCALE);
+
+/// The part of the panel to move it with, from its top left corner. The same as in
+/// `overlay.slint`.
+const HANDLE: (f32, f32) = (640.0, 72.0);
 
 /// Position in the panel, from its top left corner.
 type Position = (f32, f32);
@@ -60,6 +67,8 @@ pub struct PanelState {
     pub settings: ScreenSettings,
     pub source: Source,
     pub stereo_mode: StereoMode,
+    /// Nothing means the one of Windows.
+    pub language: Option<Language>,
 }
 
 /// A rectangle of pixels.
@@ -107,6 +116,8 @@ struct Shared {
     hotkey_works: AtomicBool,
     /// Two `f32`.
     pointer: AtomicU64,
+    /// Two `f32`: how far the user moved the panel since the render loop last looked.
+    moved: AtomicU64,
     picture: Mutex<Picture>,
 }
 
@@ -118,6 +129,7 @@ impl Shared {
             hint: AtomicBool::new(false),
             hotkey_works: AtomicBool::new(false),
             pointer: AtomicU64::new(0),
+            moved: AtomicU64::new(0),
             picture: Mutex::new(Picture {
                 pixels: vec![[0; 4]; (PANEL_PIXELS.0 * PANEL_PIXELS.1) as usize],
                 changed: None,
@@ -126,17 +138,37 @@ impl Shared {
     }
 
     fn pointer(&self) -> Position {
-        let bits = self.pointer.load(Ordering::Relaxed);
-        (
-            f32::from_bits((bits >> 32) as u32),
-            f32::from_bits(bits as u32),
-        )
+        unpack(self.pointer.load(Ordering::Relaxed))
     }
 
-    fn set_pointer(&self, (x, y): Position) {
-        let bits = (u64::from(x.to_bits()) << 32) | u64::from(y.to_bits());
-        self.pointer.store(bits, Ordering::Relaxed);
+    fn set_pointer(&self, position: Position) {
+        self.pointer.store(pack(position), Ordering::Relaxed);
     }
+
+    fn move_panel(&self, (x, y): (f32, f32)) {
+        let add = |bits| {
+            let before = unpack(bits);
+            Some(pack((before.0 + x, before.1 + y)))
+        };
+        let _ = self
+            .moved
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, add);
+    }
+
+    fn take_movement(&self) -> (f32, f32) {
+        unpack(self.moved.swap(0, Ordering::Relaxed))
+    }
+}
+
+fn pack((x, y): (f32, f32)) -> u64 {
+    (u64::from(x.to_bits()) << 32) | u64::from(y.to_bits())
+}
+
+fn unpack(bits: u64) -> (f32, f32) {
+    (
+        f32::from_bits((bits >> 32) as u32),
+        f32::from_bits(bits as u32),
+    )
 }
 
 /// The input thread's way to the panel.
@@ -144,6 +176,8 @@ struct PanelInput {
     events: Sender<PanelEvent>,
     commands: Sender<AppCommands>,
     shared: Arc<Shared>,
+    /// The user holds the panel at its handle.
+    moving: Cell<bool>,
 }
 
 impl PanelInput {
@@ -153,6 +187,8 @@ impl PanelInput {
             .send(PanelEvent::Opened(center))
             .context("The panel is gone")?;
         self.shared.set_pointer(center);
+        self.moving.set(false);
+        self.shared.take_movement();
         self.shared.blocked.store(false, Ordering::Relaxed);
         self.shared.hint.store(false, Ordering::Release);
         self.shared.open.store(true, Ordering::Release);
@@ -182,18 +218,84 @@ impl PanelInput {
     fn mouse(&self, event: MouseEvent, speed: f32) {
         let mut pointer = self.shared.pointer();
         let event = match event {
+            // The pointer stays where it holds the panel.
+            MouseEvent::Move { x, y } if self.moving.get() => {
+                self.shared.move_panel((x as f32 * speed, y as f32 * speed));
+                return;
+            }
             MouseEvent::Move { x, y } => {
                 pointer.0 = (pointer.0 + x as f32 * speed).clamp(0.0, PANEL_SIZE.0 - 1.0);
                 pointer.1 = (pointer.1 + y as f32 * speed).clamp(0.0, PANEL_SIZE.1 - 1.0);
                 self.shared.set_pointer(pointer);
                 PanelEvent::Move(pointer)
             }
-            MouseEvent::Press(0) => PanelEvent::Press(pointer),
-            MouseEvent::Release(0) => PanelEvent::Release(pointer),
+            MouseEvent::Press(0) => {
+                self.moving
+                    .set(pointer.0 < HANDLE.0 && pointer.1 < HANDLE.1);
+                PanelEvent::Press(pointer)
+            }
+            MouseEvent::Release(0) => {
+                self.moving.set(false);
+                PanelEvent::Release(pointer)
+            }
             MouseEvent::Wheel(delta) => PanelEvent::Wheel(pointer, delta),
             _ => return,
         };
         let _ = self.events.send(event);
+    }
+}
+
+/// Decides when to tell how to open the overlay: after the start and whenever a game
+/// starts, but not before the picture in the headset is stable.
+pub struct HintTimer {
+    due: bool,
+    stable_since: Option<Instant>,
+    last_frame: Option<Instant>,
+    /// When the picture last came from a game.
+    last_game: Option<Instant>,
+}
+
+impl HintTimer {
+    const STABLE_TIME: Duration = Duration::from_secs(2);
+    /// Longer than this without a frame, and the picture was interrupted.
+    const LONGEST_FRAME: Duration = Duration::from_millis(500);
+    /// Games also reconnect while running, for example with a new resolution.
+    const RECONNECT_TIME: Duration = Duration::from_secs(30);
+
+    pub fn new() -> Self {
+        Self {
+            due: true,
+            stable_since: None,
+            last_frame: None,
+            last_game: None,
+        }
+    }
+
+    /// The user knows how.
+    pub fn overlay_opened(&mut self) {
+        self.due = false;
+    }
+
+    pub fn source_is(&mut self, source: Source, now: Instant) {
+        if source != Source::Katanga {
+            return;
+        }
+        let last = self.last_game.replace(now);
+        if last.is_none_or(|last| now - last > Self::RECONNECT_TIME) {
+            self.due = true;
+        }
+    }
+
+    /// Returns whether it is time for the hint.
+    pub fn frame_shown(&mut self, now: Instant) -> bool {
+        let last = self.last_frame.replace(now);
+        if last.is_none_or(|last| now - last > Self::LONGEST_FRAME) {
+            self.stable_since = Some(now);
+        }
+        let stable = self
+            .stable_since
+            .is_some_and(|since| now - since >= Self::STABLE_TIME);
+        stable && std::mem::take(&mut self.due)
     }
 }
 
@@ -216,6 +318,7 @@ impl Overlay {
             events: events.clone(),
             commands: sender.clone(),
             shared: shared.clone(),
+            moving: Cell::new(false),
         })?;
         ui::start(shared.clone(), received, sender, input.closer())?;
         Ok(Self {
@@ -265,6 +368,7 @@ impl Overlay {
 
     /// Tells how to open the overlay, for a few seconds.
     pub fn show_hint(&self) {
+        log::info!("Showing how to open the overlay");
         let _ = self.events.send(PanelEvent::Hint);
     }
 
@@ -281,6 +385,11 @@ impl Overlay {
     pub fn pointer(&self) -> Option<Position> {
         let blocked = self.shared.blocked.load(Ordering::Relaxed);
         (self.is_open() && !blocked).then(|| self.shared.pointer())
+    }
+
+    /// How far the user moved the panel since the last time, in panel units.
+    pub fn take_movement(&self) -> (f32, f32) {
+        self.shared.take_movement()
     }
 
     /// Hands over what was drawn since the last time: all pixels, and the part of
@@ -311,6 +420,7 @@ mod tests {
             events,
             commands: channel().0,
             shared: shared.clone(),
+            moving: Cell::new(false),
         };
         input.open().unwrap();
         assert!(shared.open.load(Ordering::Relaxed));
@@ -335,6 +445,86 @@ mod tests {
                 PanelEvent::Closed,
             ]
         );
+    }
+
+    #[test]
+    fn panel_moves_while_held_at_its_handle() {
+        let shared = Arc::new(Shared::new());
+        let (events, received) = channel();
+        let input = PanelInput {
+            events,
+            commands: channel().0,
+            shared: shared.clone(),
+            moving: Cell::new(false),
+        };
+        let go = |x, y| input.mouse(MouseEvent::Move { x, y }, 0.5);
+        input.open().unwrap();
+        // Holding anything else does not move it.
+        input.mouse(MouseEvent::Press(0), 0.5);
+        go(0, -500);
+        assert_eq!(shared.take_movement(), (0.0, 0.0));
+        input.mouse(MouseEvent::Release(0), 0.5);
+
+        assert_eq!(shared.pointer(), (360.0, 30.0));
+        input.mouse(MouseEvent::Press(0), 0.5);
+        received.try_iter().count();
+        go(3000, 10);
+        go(100, -50);
+        assert_eq!(shared.take_movement(), (1550.0, -20.0));
+        assert_eq!(shared.take_movement(), (0.0, 0.0), "only once");
+        assert_eq!(shared.pointer(), (360.0, 30.0));
+        assert_eq!(received.try_iter().count(), 0, "nothing to draw");
+        input.mouse(MouseEvent::Release(0), 0.5);
+        go(20, 0);
+        assert_eq!(shared.pointer(), (370.0, 30.0));
+        assert_eq!(shared.take_movement(), (0.0, 0.0));
+
+        // Closed while held: the next time starts afresh.
+        input.mouse(MouseEvent::Press(0), 0.5);
+        go(20, 0);
+        input.close();
+        input.open().unwrap();
+        go(20, 0);
+        assert_eq!(shared.pointer(), (370.0, 280.0));
+        assert_eq!(shared.take_movement(), (0.0, 0.0));
+
+        // The button to close is not part of the handle.
+        go(608, -476);
+        assert_eq!(shared.pointer(), (674.0, 42.0));
+        input.mouse(MouseEvent::Press(0), 0.5);
+        go(20, 0);
+        assert_eq!(shared.take_movement(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn hint_waits_for_the_headset_and_returns_with_each_game() {
+        let start = Instant::now();
+        let at = |seconds: f32| start + Duration::from_secs_f32(seconds);
+        // When it is shown, with a frame every tenth of a second.
+        let play = |hint: &mut HintTimer, from: u32, to: u32, source: Source| {
+            (from * 10..to * 10)
+                .map(|tenth| tenth as f32 / 10.0)
+                .filter(|&time| {
+                    hint.source_is(source, at(time));
+                    hint.frame_shown(at(time))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut hint = HintTimer::new();
+        // The headset interrupts the first picture after a second.
+        assert!(play(&mut hint, 0, 1, Source::Katanga).is_empty());
+        assert_eq!(play(&mut hint, 3, 20, Source::Katanga), [5.0]);
+        // A short gap is the same game.
+        assert!(play(&mut hint, 20, 30, Source::Desktop).is_empty());
+        assert!(play(&mut hint, 30, 60, Source::Katanga).is_empty());
+        // The next game.
+        assert!(play(&mut hint, 60, 100, Source::Desktop).is_empty());
+        assert_eq!(play(&mut hint, 100, 110, Source::Katanga), [100.0]);
+
+        let mut hint = HintTimer::new();
+        assert!(play(&mut hint, 0, 1, Source::Desktop).is_empty());
+        hint.overlay_opened();
+        assert!(play(&mut hint, 1, 9, Source::Desktop).is_empty());
     }
 
     #[test]

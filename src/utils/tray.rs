@@ -2,94 +2,120 @@ use std::sync::{Arc, Mutex};
 
 use tray_item::{IconSource, TrayItem};
 
-use crate::{loaders::StereoMode, utils::commands::ToggleSetting};
+use crate::{language::Language, loaders::StereoMode, utils::commands::ToggleSetting};
 
 use super::commands::{AppCommands, AppState};
 
-#[cfg_attr(feature = "profiling", profiling::function)]
-fn add_tray_message_sender(
-    tray_state: &Arc<Mutex<AppState>>,
-    tray: &mut TrayItem,
-    entry_name: &'static str,
-    message: &'static AppCommands,
-) -> anyhow::Result<()> {
-    let cloned_state = tray_state.clone();
-    Ok(tray.add_menu_item(entry_name, move || {
-        if let Ok(mut locked_state) = cloned_state.lock() {
-            locked_state.message = Some(message);
-        }
-    })?)
+/// Labels have no command.
+#[rustfmt::skip]
+pub(crate) const MENU: &[(&str, Option<&AppCommands>)] = &[
+    ("Settings", None),
+    ("Swap Eyes", Some(&AppCommands::ToggleSettings(ToggleSetting::SwapEyes))),
+    ("Flip X", Some(&AppCommands::ToggleSettings(ToggleSetting::FlipX))),
+    ("Flip Y", Some(&AppCommands::ToggleSettings(ToggleSetting::FlipY))),
+    ("Toggle Ambient Light", Some(&AppCommands::ToggleSettings(ToggleSetting::AmbientLight))),
+    ("Desktop Settings", None),
+    ("Mono", Some(&AppCommands::SetStereoMode(StereoMode::Mono))),
+    ("Half-SBS", Some(&AppCommands::SetStereoMode(StereoMode::Sbs))),
+    ("Full-SBS", Some(&AppCommands::SetStereoMode(StereoMode::FullSbs))),
+    ("Half-TAB", Some(&AppCommands::SetStereoMode(StereoMode::Tab))),
+    ("Full-TAB", Some(&AppCommands::SetStereoMode(StereoMode::FullTab))),
+    ("Actions", None),
+    ("Open Overlay (Ctrl+F9)", Some(&AppCommands::ToggleOverlay)),
+    ("Reload Screen", Some(&AppCommands::Reload)),
+    ("Recenter", Some(&AppCommands::Recenter(true))),
+    ("Recenter w/ Pitch", Some(&AppCommands::Recenter(false))),
+    ("Restart as Administrator", Some(&AppCommands::RestartAsAdmin)),
+    ("Quit", Some(&AppCommands::Quit)),
+];
+
+fn can_restart_as_admin() -> bool {
+    #[cfg(target_os = "windows")]
+    return !super::elevation::is_elevated();
+    #[cfg(not(target_os = "windows"))]
+    false
 }
 
 #[cfg_attr(feature = "profiling", profiling::function)]
-fn add_all_tray_message_senders(
+pub(crate) fn build_tray(
     tray_state: &Arc<Mutex<AppState>>,
+    language: Language,
+) -> anyhow::Result<TrayItem> {
+    log::info!("Building system tray in {}", language.name());
+    let mut tray = TrayItem::new("VR Screen Cap", IconSource::Resource("tray-icon"))?;
+    fill(&mut tray, tray_state, language)?;
+    Ok(tray)
+}
+
+fn fill(
     tray: &mut TrayItem,
-    entries: &[(&'static str, &'static AppCommands)],
+    tray_state: &Arc<Mutex<AppState>>,
+    language: Language,
 ) -> anyhow::Result<()> {
-    for (entry_name, message) in entries {
-        add_tray_message_sender(tray_state, tray, entry_name, message)?;
+    for &(text, command) in MENU {
+        let text = language.text(text);
+        let Some(command) = command else {
+            tray.add_label(text)?;
+            continue;
+        };
+        if matches!(command, AppCommands::RestartAsAdmin) && !can_restart_as_admin() {
+            continue;
+        }
+        let state = tray_state.clone();
+        tray.add_menu_item(text, move || {
+            if let Ok(mut state) = state.lock() {
+                state.message = Some(command);
+            }
+        })?;
     }
     Ok(())
 }
 
-#[cfg_attr(feature = "profiling", profiling::function)]
-pub(crate) fn build_tray(tray_state: &Arc<Mutex<AppState>>) -> anyhow::Result<TrayItem> {
-    log::info!("Building system tray");
-    let mut tray = TrayItem::new("VR Screen Cap", IconSource::Resource("tray-icon"))?;
+/// Entries cannot be renamed, so this replaces the whole tray icon.
+#[cfg(target_os = "windows")]
+pub(crate) fn translate_tray(
+    tray: &mut Option<TrayItem>,
+    tray_state: &Arc<Mutex<AppState>>,
+    language: Language,
+) {
+    use windows::{
+        core::w,
+        Win32::{
+            System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::UnregisterClassW,
+        },
+    };
 
-    tray.add_label("Settings")?;
-    add_all_tray_message_senders(
-        tray_state,
-        &mut tray,
-        &[
-            (
-                "Swap Eyes",
-                &AppCommands::ToggleSettings(ToggleSetting::SwapEyes),
-            ),
-            ("Flip X", &AppCommands::ToggleSettings(ToggleSetting::FlipX)),
-            ("Flip Y", &AppCommands::ToggleSettings(ToggleSetting::FlipY)),
-            (
-                "Toggle Ambient Light",
-                &AppCommands::ToggleSettings(ToggleSetting::AmbientLight),
-            ),
-        ],
-    )?;
-
-    tray.add_label("Desktop Settings")?;
-    add_all_tray_message_senders(
-        tray_state,
-        &mut tray,
-        &[
-            ("Mono", &AppCommands::SetStereoMode(StereoMode::Mono)),
-            ("Half-SBS", &AppCommands::SetStereoMode(StereoMode::Sbs)),
-            ("Full-SBS", &AppCommands::SetStereoMode(StereoMode::FullSbs)),
-            ("Half-TAB", &AppCommands::SetStereoMode(StereoMode::Tab)),
-            ("Full-TAB", &AppCommands::SetStereoMode(StereoMode::FullTab)),
-        ],
-    )?;
-
-    tray.add_label("Actions")?;
-    add_all_tray_message_senders(
-        tray_state,
-        &mut tray,
-        &[
-            ("Open Overlay (Ctrl+F9)", &AppCommands::ToggleOverlay),
-            ("Reload Screen", &AppCommands::Reload),
-            ("Recenter", &AppCommands::Recenter(true)),
-            ("Recenter w/ Pitch", &AppCommands::Recenter(false)),
-        ],
-    )?;
-    #[cfg(target_os = "windows")]
-    if !super::elevation::is_elevated() {
-        add_tray_message_sender(
-            tray_state,
-            &mut tray,
-            "Restart as Administrator",
-            &AppCommands::RestartAsAdmin,
-        )?;
+    // Waits until its window is gone, but `tray-item` leaves the window class behind
+    // and fails if there is one already.
+    *tray = None;
+    let unregistered = unsafe {
+        GetModuleHandleW(None).and_then(|module| UnregisterClassW(w!("my_window"), module))
+    };
+    if let Err(err) = unregistered {
+        log::warn!("The old tray icon is still in use: {err}");
     }
-    add_tray_message_sender(tray_state, &mut tray, "Quit", &AppCommands::Quit)?;
+    match build_tray(tray_state, language) {
+        Ok(new) => *tray = Some(new),
+        Err(err) => log::error!("There is no tray icon until the next start: {err:#}"),
+    }
+}
 
-    Ok(tray)
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    /// Shows an icon for a moment.
+    /// `cargo test -- --ignored tray_icon`
+    #[test]
+    #[ignore]
+    fn tray_icon_can_be_replaced() {
+        let state = Arc::new(Mutex::new(AppState { message: None }));
+        let mut tray = Some(build_tray(&state, Language::ENGLISH).unwrap());
+        for language in Language::all().chain(Language::all()) {
+            let start = std::time::Instant::now();
+            translate_tray(&mut tray, &state, language);
+            println!("{} after {:?}", language.name(), start.elapsed());
+            assert!(tray.is_some());
+        }
+    }
 }

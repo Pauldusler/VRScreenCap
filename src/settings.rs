@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{AppConfig, ScreenSettings},
+    language::Language,
     loaders::StereoMode,
 };
 
@@ -87,8 +88,9 @@ impl SavedScreen {
 #[serde(default)]
 struct Saved {
     version: u32,
-    /// The user knows how to open the overlay.
-    overlay_was_opened: bool,
+    /// Its code, or nothing for the one of the system.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
     screen: SavedScreen,
     /// From later versions, kept as it is.
     #[serde(flatten)]
@@ -148,30 +150,34 @@ impl Settings {
             .unwrap_or(StereoMode::Mono)
     }
 
-    pub fn overlay_was_opened(&self) -> bool {
-        self.saved.overlay_was_opened
+    /// What the user has chosen, if this version knows it.
+    pub fn language(&self) -> Option<Language> {
+        self.saved.language.as_deref().and_then(Language::of_locale)
+    }
+
+    pub fn change_language(&mut self, language: Option<Language>) {
+        self.update(|saved| saved.language = language.map(|language| language.code().to_owned()));
     }
 
     pub fn change_screen(&mut self, before: ScreenSettings, after: ScreenSettings) {
-        self.update(|saved| saved.screen.change(before, after), true);
+        self.update_screen(|screen| screen.change(before, after));
     }
 
     pub fn change_desktop_stereo_mode(&mut self, mode: StereoMode) {
-        self.update(|saved| saved.screen.desktop_stereo_mode = Some(mode), true);
+        self.update_screen(|screen| screen.desktop_stereo_mode = Some(mode));
     }
 
     pub fn reset_screen(&mut self) {
-        self.update(|saved| saved.screen = SavedScreen::default(), true);
+        self.update_screen(|screen| *screen = SavedScreen::default());
     }
 
-    pub fn set_overlay_was_opened(&mut self) {
-        self.update(|saved| saved.overlay_was_opened = true, false);
-    }
-
-    fn update(&mut self, change: impl FnOnce(&mut Saved), is_screen: bool) {
-        if is_screen && self.ignores_screen {
-            return;
+    fn update_screen(&mut self, change: impl FnOnce(&mut SavedScreen)) {
+        if !self.ignores_screen {
+            self.update(|saved| change(&mut saved.screen));
         }
+    }
+
+    fn update(&mut self, change: impl FnOnce(&mut Saved)) {
         let before = self.saved.clone();
         change(&mut self.saved);
         if self.saved != before {
@@ -272,7 +278,6 @@ mod tests {
     fn arguments_come_before_saved_settings_before_defaults() {
         let path = file("order");
         let mut settings = Settings::load_from(Some(path.clone()), false);
-        assert!(!settings.overlay_was_opened());
         let before = AppConfig::default().settings();
         let after = ScreenSettings {
             distance: 7.5,
@@ -281,12 +286,10 @@ mod tests {
         };
         settings.change_screen(before, after);
         settings.change_desktop_stereo_mode(StereoMode::FullSbs);
-        settings.set_overlay_was_opened();
         // Does not wait for the delay.
         drop(settings);
 
         let settings = Settings::load_from(Some(path.clone()), false);
-        assert!(settings.overlay_was_opened());
         assert_eq!(settings.desktop_stereo_mode(), StereoMode::FullSbs);
         // Given, even though it equals the default.
         let (mut config, matches) = arguments(&["--distance=20"]);
@@ -306,19 +309,18 @@ mod tests {
         let (mut config, matches) = arguments(&[]);
         settings.apply_with(&mut config, &matches);
         assert_eq!(config.settings(), before);
-        assert!(
-            settings.overlay_was_opened(),
-            "is not a setting of the screen"
-        );
     }
 
     #[test]
     fn changes_are_saved_while_running() {
         let path = file("running");
         let mut settings = Settings::load_from(Some(path.clone()), false);
-        settings.set_overlay_was_opened();
+        settings.change_desktop_stereo_mode(StereoMode::Sbs);
         std::thread::sleep(SAVE_DELAY + Duration::from_millis(500));
-        assert!(read(&path).overlay_was_opened);
+        assert_eq!(
+            read(&path).screen.desktop_stereo_mode,
+            Some(StereoMode::Sbs)
+        );
     }
 
     #[test]
@@ -332,15 +334,43 @@ mod tests {
         settings.apply_with(&mut config, &matches);
         assert_eq!(config.distance, 20.0);
         settings.reset_screen();
-        settings.set_overlay_was_opened();
+        drop(settings);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        let mut settings = Settings::load_from(Some(path.clone()), false);
+        settings.reset_screen();
         drop(settings);
         let saved = read(&path);
-        assert_eq!(saved.screen.distance, Some(5.0));
-        assert!(saved.overlay_was_opened);
+        assert_eq!(saved.screen, SavedScreen::default());
         assert!(
             saved.other.contains_key("games"),
             "lost by an older version"
         );
+    }
+
+    #[test]
+    fn language_is_remembered() {
+        let path = file("language");
+        let german = Language::of_locale("de");
+        // It is not a setting of the screen.
+        for ignore_screen in [false, true] {
+            let mut settings = Settings::load_from(Some(path.clone()), ignore_screen);
+            assert_eq!(settings.language(), None);
+            settings.change_language(german);
+            settings.reset_screen();
+            drop(settings);
+            let mut settings = Settings::load_from(Some(path.clone()), ignore_screen);
+            assert_eq!(settings.language(), german);
+            settings.change_language(None);
+        }
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("language"));
+
+        // From a later version.
+        std::fs::write(&path, r#"{"language":"tlh","screen":{"distance":5.0}}"#).unwrap();
+        let settings = Settings::load_from(Some(path), false);
+        assert_eq!(settings.language(), None);
+        assert_eq!(settings.saved.screen.distance, Some(5.0));
+        assert_eq!(settings.saved.language.as_deref(), Some("tlh"));
     }
 
     #[test]

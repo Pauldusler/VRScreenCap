@@ -36,9 +36,11 @@ if (!process.CloseMainWindow() || !process.WaitForExit(5000))
 
 
 ## Settings in the headset
-Press **Ctrl+F9** while playing, or choose *Open Overlay* in the tray menu. A panel with a mouse pointer of its own appears where you look, and the game does not get the mouse until you close it with **Ctrl+F9**, **Esc** or the X. Until you have opened it for the first time, VRScreenCap shows the hotkey for a few seconds after the start.
+Press **Ctrl+F9** while playing, or choose *Open Overlay* in the tray menu. A panel with a mouse pointer of its own appears where you look, and the game does not get the mouse until you close it with **Ctrl+F9**, **Esc** or the X. Drag it at its title to move it out of the way. VRScreenCap shows the hotkey for a few seconds whenever it or a game starts.
 
-Changes from the panel and from the tray menu are saved in `%LOCALAPPDATA%\VRScreenCap\settings.json` and apply to all games. Launch parameters take precedence over them. With `--config-file`, only that file counts and changes last until VRScreenCap is closed. *Default settings* in the panel forgets everything you changed.
+Changes from the panel and from the tray menu are saved in `%LOCALAPPDATA%\VRScreenCap\settings.json` and apply to all games. Launch parameters take precedence over them. With `--config-file`, only that file counts and changes last until VRScreenCap is closed. *Default settings* in the panel forgets everything you changed about screen and picture.
+
+The panel and the tray menu are in English or German, like Windows. The *System* page of the panel lets you choose the language. For another one, copy `lang/de/LC_MESSAGES/vr-screen-cap.po` to a folder with its code, translate it and add it to `LANGUAGES` in `src/language.rs`.
 
 Good to know:
 - If only the game runs as administrator, Windows does not let VRScreenCap use the mouse. The panel then offers to restart VRScreenCap as administrator with **Ctrl+F10**; the tray menu can do the same.

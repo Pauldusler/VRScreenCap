@@ -215,7 +215,7 @@ component Action inherits Rectangle {
     in property <string> label;
     in property <string> detail;
 
-    height: 72px;
+    height: 66px;
     border-radius: 12px;
     background: Theme.card;
     HorizontalLayout {
@@ -229,12 +229,36 @@ component Action inherits Rectangle {
             Label { text: root.detail; font-size: 14px; color: Theme.muted; }
         }
         HorizontalLayout {
-            padding-top: 12px;
-            padding-bottom: 12px;
+            padding-top: 9px;
+            padding-bottom: 9px;
             spacing: 8px;
             @children
         }
     }
+}
+
+// One of many choices.
+component Tile inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked <=> touch.clicked;
+
+    border-radius: 12px;
+    background: touch.has-hover ? Theme.card-hover : Theme.card;
+    border-width: selected ? 2px : 1px;
+    border-color: selected ? Theme.accent : Theme.line;
+    animate background { duration: Theme.quick; }
+    Label {
+        x: 8px;
+        width: parent.width - 16px;
+        height: 100%;
+        text: root.text;
+        font-weight: 600;
+        horizontal-alignment: center;
+        overflow: elide;
+        color: root.selected ? Theme.accent : Theme.text;
+    }
+    touch := TouchArea { }
 }
 
 // A hotkey and what it does.
@@ -280,7 +304,13 @@ export component OverlayPanel inherits Window {
     in-out property <bool> flip-x;
     in-out property <bool> flip-y;
     in-out property <int> stereo-mode;
+    // The first one is the automatic choice.
+    in property <[string]> languages: ["Automatic", "English"];
+    in property <int> language;
+    in-out property <bool> choosing-language;
     in-out property <int> page;
+    // Held at its title. The input thread moves the panel, this only shows it.
+    out property <bool> moving: handle.pressed;
     // The screen follows, but its images are only replaced afterwards.
     out property <bool> dragging: distance-slider-dragging;
     private property <bool> distance-slider-dragging;
@@ -290,6 +320,7 @@ export component OverlayPanel inherits Window {
     callback dragging-changed();
     changed dragging => { root.dragging-changed(); }
     callback stereo-mode-chosen(int);
+    callback language-chosen(int);
     callback recenter(/* keep the horizon */ bool);
     callback reload();
     callback reset();
@@ -298,6 +329,7 @@ export component OverlayPanel inherits Window {
 
     public function opened() {
         root.confirm-quit = false;
+        root.choosing-language = false;
     }
 
     width: 720px;
@@ -317,7 +349,22 @@ export component OverlayPanel inherits Window {
             border-color: Theme.line;
         }
 
-        // Header
+        // Header. The handle has the size of HANDLE in `overlay/mod.rs`.
+        handle := TouchArea {
+            x: 0;
+            y: 0;
+            width: 640px;
+            height: 72px;
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: 10px;
+            width: handle.has-hover || handle.pressed ? 88px : 64px;
+            height: 6px;
+            border-radius: 3px;
+            background: handle.pressed ? Theme.accent : handle.has-hover ? Theme.text : Theme.track;
+            animate width, background { duration: Theme.quick; }
+        }
         Label {
             x: 32px;
             y: 22px;
@@ -359,7 +406,7 @@ export component OverlayPanel inherits Window {
             x: 32px;
             y: 78px;
             width: parent.width - 64px;
-            choices: ["Screen", "Picture", "System"];
+            choices: [@tr("Screen"), @tr("Picture"), @tr("System")];
             selected <=> root.page;
             chosen => { root.confirm-quit = false; }
         }
@@ -371,26 +418,26 @@ export component OverlayPanel inherits Window {
             alignment: start;
             spacing: 20px;
             Slider {
-                label: "Distance";
+                label: @tr("Distance");
                 minimum: 2; maximum: 60; step: 0.5;
                 value <=> root.distance;
-                value-text: Math.round(self.value * 10) / 10 + " m";
+                value-text: @tr("{} m", Math.round(self.value * 10) / 10);
                 changed-by-user => { root.settings-changed(); }
                 changed dragging => { root.distance-slider-dragging = self.dragging; }
             }
             Slider {
-                label: "Size";
+                label: @tr("Size");
                 minimum: 5; maximum: 100; step: 1;
                 value <=> root.screen-size;
-                value-text: Math.round(self.value) + " m wide";
+                value-text: @tr("{} m wide", Math.round(self.value));
                 changed-by-user => { root.settings-changed(); }
                 changed dragging => { root.distance-slider-dragging = self.dragging; }
             }
             Slider {
-                label: "Curve";
+                label: @tr("Curve");
                 minimum: 0; maximum: 1; step: 0.02;
                 value <=> root.x-curvature;
-                value-text: Math.round(self.value * 100) + " %";
+                value-text: @tr("{} %", Math.round(self.value * 100));
                 changed-by-user => { root.settings-changed(); }
                 changed dragging => { root.distance-slider-dragging = self.dragging; }
             }
@@ -404,17 +451,17 @@ export component OverlayPanel inherits Window {
             spacing: 12px;
             HorizontalLayout {
                 spacing: 12px;
-                Toggle { label: "Swap eyes"; on <=> root.swap-eyes; changed-by-user => { root.settings-changed(); } }
-                Toggle { label: "Ambient light"; on <=> root.ambient; changed-by-user => { root.settings-changed(); } }
+                Toggle { label: @tr("Swap eyes"); on <=> root.swap-eyes; changed-by-user => { root.settings-changed(); } }
+                Toggle { label: @tr("Ambient light"); on <=> root.ambient; changed-by-user => { root.settings-changed(); } }
             }
             HorizontalLayout {
                 spacing: 12px;
-                Toggle { label: "Flip horizontally"; on <=> root.flip-x; changed-by-user => { root.settings-changed(); } }
-                Toggle { label: "Flip vertically"; on <=> root.flip-y; changed-by-user => { root.settings-changed(); } }
+                Toggle { label: @tr("Flip horizontally"); on <=> root.flip-x; changed-by-user => { root.settings-changed(); } }
+                Toggle { label: @tr("Flip vertically"); on <=> root.flip-y; changed-by-user => { root.settings-changed(); } }
             }
             Label {
                 height: 24px;
-                text: root.stereo-is-fixed ? "3D format, set by the game" : "3D format of the desktop";
+                text: root.stereo-is-fixed ? @tr("3D format, set by the game") : @tr("3D format of the desktop");
                 font-size: 15px;
                 color: Theme.muted;
             }
@@ -431,23 +478,34 @@ export component OverlayPanel inherits Window {
             y: 146px;
             width: root.width - 64px;
             alignment: start;
-            spacing: 12px;
+            spacing: 10px;
             Action {
-                label: "Reload screen";
-                detail: "If the picture is frozen";
-                Button { text: "Reload"; clicked => { root.reload(); } }
+                label: @tr("Reload screen");
+                detail: @tr("If the picture is frozen");
+                Button { text: @tr("Reload"); clicked => { root.reload(); } }
             }
             Action {
-                label: "Default settings";
-                detail: "Screen and picture";
-                Button { text: "Reset"; clicked => { root.reset(); } }
+                label: @tr("Default settings");
+                detail: @tr("Screen and picture");
+                Button { text: @tr("Reset"); clicked => { root.reset(); } }
             }
             Action {
-                label: root.confirm-quit ? "Really quit?" : "Quit VRScreenCap";
-                detail: root.confirm-quit ? "The game keeps running" : "Leaves the virtual screen";
-                if root.confirm-quit: Button { text: "Cancel"; clicked => { root.confirm-quit = false; } }
+                label: @tr("Language");
+                detail: @tr("Panel and tray menu");
                 Button {
-                    text: "Quit";
+                    text: root.languages[root.language] + "  ›";
+                    clicked => {
+                        root.confirm-quit = false;
+                        root.choosing-language = true;
+                    }
+                }
+            }
+            Action {
+                label: root.confirm-quit ? @tr("Really quit?") : @tr("Quit VRScreenCap");
+                detail: root.confirm-quit ? @tr("The game keeps running") : @tr("Leaves the virtual screen");
+                if root.confirm-quit: Button { text: @tr("Cancel"); clicked => { root.confirm-quit = false; } }
+                Button {
+                    text: @tr("Quit");
                     danger: true;
                     clicked => {
                         if (root.confirm-quit) { root.quit(); } else { root.confirm-quit = true; }
@@ -470,10 +528,10 @@ export component OverlayPanel inherits Window {
             width: parent.width - 64px;
             height: 48px;
             spacing: 12px;
-            Button { text: "Recenter"; primary: true; clicked => { root.recenter(true); } }
-            Button { text: "Recenter with tilt"; clicked => { root.recenter(false); } }
+            Button { text: @tr("Recenter"); primary: true; clicked => { root.recenter(true); } }
+            Button { text: @tr("Recenter with tilt"); clicked => { root.recenter(false); } }
             Label {
-                text: "Ctrl+F9 closes";
+                text: @tr("Ctrl+F9 closes");
                 horizontal-alignment: right;
                 horizontal-stretch: 1;
                 font-size: 15px;
@@ -481,7 +539,51 @@ export component OverlayPanel inherits Window {
             }
         }
 
-        // Covers everything below the title.
+        // Covers everything below the title. Has room for 18 choices.
+        if root.choosing-language: Rectangle {
+            x: 24px;
+            y: 72px;
+            width: parent.width - 48px;
+            height: parent.height - 96px;
+            background: Theme.panel;
+            // Nothing below it gets the mouse.
+            TouchArea { }
+            Label {
+                x: 8px;
+                y: 4px;
+                text: @tr("Language");
+                font-size: 20px;
+                font-weight: 600;
+            }
+            Label {
+                x: 8px;
+                y: 32px;
+                text: @tr("Automatic: like Windows");
+                font-size: 14px;
+                color: Theme.muted;
+            }
+            Button {
+                x: parent.width - self.width - 8px;
+                y: 4px;
+                width: self.min-width;
+                text: "‹  " + @tr("Back");
+                clicked => { root.choosing-language = false; }
+            }
+            for name[index] in root.languages: Tile {
+                x: 8px + Math.mod(index, 3) * 222px;
+                y: 74px + Math.floor(index / 3) * 62px;
+                width: 212px;
+                height: 52px;
+                text: name;
+                selected: index == root.language;
+                clicked => {
+                    root.choosing-language = false;
+                    root.language-chosen(index);
+                }
+            }
+        }
+
+        // The same.
         if root.needs-admin: Rectangle {
             x: 24px;
             y: 70px;
@@ -493,21 +595,21 @@ export component OverlayPanel inherits Window {
                 alignment: center;
                 spacing: 14px;
                 Label {
-                    text: "This game runs as administrator";
+                    text: @tr("This game runs as administrator");
                     font-size: 26px;
                     font-weight: 600;
                 }
                 Label {
-                    text: "Windows keeps its mouse away from programs that do not. The settings work once VRScreenCap runs as administrator, too.";
+                    text: @tr("Windows keeps its mouse away from programs that do not. The settings work once VRScreenCap runs as administrator, too.");
                     color: Theme.muted;
                     wrap: word-wrap;
                 }
                 Rectangle { height: 10px; }
-                Hotkey { keys: "Ctrl+F10"; label: "Restart VRScreenCap as administrator"; primary: true; }
-                Hotkey { keys: "Ctrl+F9"; label: "Close"; }
+                Hotkey { keys: @tr("Ctrl+F10"); label: @tr("Restart VRScreenCap as administrator"); primary: true; }
+                Hotkey { keys: @tr("Ctrl+F9"); label: @tr("Close"); }
                 Rectangle { height: 10px; }
                 Label {
-                    text: "Windows asks for permission on the desktop, so you may have to lift the headset for a moment.";
+                    text: @tr("Windows asks for permission on the desktop, so you may have to lift the headset for a moment.");
                     font-size: 15px;
                     color: Theme.muted;
                     wrap: word-wrap;
@@ -515,26 +617,43 @@ export component OverlayPanel inherits Window {
             }
         }    }
 
-    // Below the middle, where it does not cover what the user looks at.
+    // In the corner, where it does not cover what the user looks at.
     if root.hint: Rectangle {
-        y: parent.height - self.height - 40px;
+        x: parent.width - self.width;
+        y: 0;
         width: row.preferred-width;
-        height: 84px;
-        border-radius: 24px;
+        height: 48px;
+        border-radius: 14px;
         background: Theme.panel;
         border-width: 1px;
         border-color: Theme.line;
         opacity: root.hint-visible ? 1 : 0;
         animate opacity { duration: 300ms; }
         row := HorizontalLayout {
-            padding-left: root.hotkey-works ? 16px : 28px;
-            padding-right: 28px;
-            alignment: center;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 9px;
+            if root.hotkey-works: Label { text: @tr("Press"); font-size: 15px; }
             if root.hotkey-works: VerticalLayout {
                 alignment: center;
-                Hotkey { keys: "Ctrl+F9"; label: "opens the settings"; primary: true; }
+                Rectangle {
+                    width: hotkey.preferred-width + 18px;
+                    height: 28px;
+                    border-radius: 8px;
+                    background: Theme.accent;
+                    hotkey := Label {
+                        text: @tr("Ctrl+F9");
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.on-accent;
+                    }
+                }
             }
-            if !root.hotkey-works: Label { text: "The tray icon opens the settings"; }
+            Label {
+                text: root.hotkey-works ? @tr("to open the VRScreenCap overlay")
+                    : @tr("Open the VRScreenCap overlay from the tray icon");
+                font-size: 15px;
+            }
         }
     }
 }

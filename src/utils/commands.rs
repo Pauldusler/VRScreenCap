@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use tray_item::TrayItem;
 
-use crate::{config::ScreenSettings, loaders::StereoMode};
+use crate::{config::ScreenSettings, language::Language, loaders::StereoMode};
 
 use super::tray;
 
@@ -20,6 +20,8 @@ pub(crate) enum AppCommands {
         changing: bool,
     },
     ResetSettings,
+    /// Nothing means the one of the system.
+    SetLanguage(Option<Language>),
     RestartAsAdmin,
 }
 
@@ -34,7 +36,7 @@ pub(crate) enum ToggleSetting {
 pub(crate) struct AppContext {
     pub state: Arc<Mutex<AppState>>,
     #[cfg(not(target_os = "android"))]
-    _tray: TrayItem,
+    pub tray: Option<TrayItem>,
 }
 
 pub(crate) struct AppState {
@@ -53,11 +55,11 @@ pub(crate) struct RecenterRequest {
 }
 
 impl AppContext {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(language: Language) -> anyhow::Result<Self> {
         let state = Arc::new(Mutex::new(AppState { message: None }));
 
         #[cfg(not(target_os = "android"))]
-        let tray = tray::build_tray(&state)?;
+        let tray = tray::build_tray(&state, language)?;
 
         #[cfg(target_os = "windows")]
         if let Err(err) = super::close_window::open(&state) {
@@ -67,7 +69,7 @@ impl AppContext {
         Ok(Self {
             state,
             #[cfg(not(target_os = "android"))]
-            _tray: tray,
+            tray: Some(tray),
         })
     }
 }

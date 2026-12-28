@@ -31,6 +31,7 @@ use engine::{
     WgpuContext, WgpuLoader,
 };
 use frame_pacer::FrameFeed;
+use language::Language;
 use loaders::{blank_loader::BlankLoader, CaptureSource, Loader, StereoMode};
 use log::error;
 use settings::Settings;
@@ -53,6 +54,7 @@ mod config;
 mod conversions;
 mod engine;
 mod frame_pacer;
+mod language;
 mod loaders;
 #[cfg(target_os = "windows")]
 mod overlay;
@@ -122,7 +124,10 @@ pub fn launch() {
             }
         };
 
-    let app = match AppContext::new() {
+    let settings_file = Settings::load(AppConfig::parse().config_file.is_some());
+    let language = settings_file.language().unwrap_or_else(Language::of_system);
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut app = match AppContext::new(language) {
         Ok(app) => app,
         Err(err) => {
             log::error!("Failed to create app context: {}", err);
@@ -164,6 +169,9 @@ pub fn launch() {
         &wgpu_context,
         &app.state,
         &mut config_context,
+        settings_file,
+        #[cfg(target_os = "windows")]
+        &mut app.tray,
         #[cfg(target_os = "windows")]
         overlay.as_ref(),
     ) {
@@ -258,6 +266,8 @@ fn run(
     wgpu_context: &WgpuContext,
     app_state: &Arc<Mutex<AppState>>,
     config: &mut Option<ConfigContext>,
+    mut settings_file: Settings,
+    #[cfg(target_os = "windows")] tray: &mut Option<tray_item::TrayItem>,
     #[cfg(target_os = "windows")] overlay: Option<&overlay::Overlay>,
 ) -> anyhow::Result<()> {
     // Load the shaders from disk
@@ -281,11 +291,10 @@ fn run(
         }) => config.clone(),
         _ => AppConfig::parse(),
     };
-    let mut settings_file = Settings::load(AppConfig::parse().config_file.is_some());
     settings_file.apply(&mut app_config);
     let mut default_stereo_mode = settings_file.desktop_stereo_mode();
-    // Once the headset shows something.
-    let mut hint_due = !settings_file.overlay_was_opened();
+    #[cfg(target_os = "windows")]
+    let mut hint = overlay::HintTimer::new();
 
     let mut loaders: Vec<Box<dyn Loader>> = vec![
         #[cfg(target_os = "windows")]
@@ -807,6 +816,16 @@ fn run(
                         None
                     }
                     #[cfg(target_os = "windows")]
+                    AppCommands::SetLanguage(chosen) => {
+                        let before = settings_file.language();
+                        settings_file.change_language(chosen);
+                        let language = chosen.unwrap_or_else(Language::of_system);
+                        if language != before.unwrap_or_else(Language::of_system) {
+                            utils::tray::translate_tray(tray, app_state, language);
+                        }
+                        None
+                    }
+                    #[cfg(target_os = "windows")]
                     AppCommands::ToggleOverlay => {
                         if let Some(overlay) = overlay {
                             overlay.toggle();
@@ -834,14 +853,14 @@ fn run(
             #[cfg(target_os = "windows")]
             if let Some(overlay) = overlay {
                 if overlay.is_open() {
-                    settings_file.set_overlay_was_opened();
-                    hint_due = false;
+                    hint.overlay_opened();
                 }
                 let source = match current_loader {
                     Some(0) => overlay::Source::Katanga,
                     Some(1) => overlay::Source::Desktop,
                     _ => overlay::Source::Nothing,
                 };
+                hint.source_is(source, time);
                 overlay.show(overlay::PanelState {
                     settings: app_config.settings(),
                     source,
@@ -850,6 +869,7 @@ fn run(
                     } else {
                         default_stereo_mode
                     },
+                    language: settings_file.language(),
                 });
             }
         }
@@ -1376,8 +1396,7 @@ fn run(
             );
             drop(layers);
             #[cfg(target_os = "windows")]
-            if let Some(overlay) = overlay.filter(|_| shown && hint_due) {
-                hint_due = false;
+            if let Some(overlay) = overlay.filter(|_| shown && hint.frame_shown(time)) {
                 overlay.show_hint();
             }
             // If a frame with the overlay is rejected, try without it first.

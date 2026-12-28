@@ -17,13 +17,15 @@ use slint::{
         software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
         Platform, PointerEventButton, WindowAdapter, WindowEvent,
     },
-    LogicalPosition, PhysicalSize, PlatformError,
+    LogicalPosition, ModelRc, PhysicalSize, PlatformError, SharedString,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
 };
 
-use crate::{config::ScreenSettings, loaders::StereoMode, utils::commands::AppCommands};
+use crate::{
+    config::ScreenSettings, language::Language, loaders::StereoMode, utils::commands::AppCommands,
+};
 
 use super::{Area, PanelEvent, PanelState, Position, Shared, Source, PANEL_PIXELS, SCALE};
 
@@ -145,6 +147,14 @@ impl Panel {
             }
         });
         let sender = commands.clone();
+        self.ui.on_language_chosen(move |index| {
+            // The first one is the automatic choice.
+            let language = (index as usize)
+                .checked_sub(1)
+                .and_then(|index| Language::all().nth(index));
+            let _ = sender.send(AppCommands::SetLanguage(language));
+        });
+        let sender = commands.clone();
         self.ui.on_recenter(move |level| {
             let _ = sender.send(AppCommands::Recenter(level));
         });
@@ -164,7 +174,21 @@ impl Panel {
             settings,
             source,
             stereo_mode,
+            language: chosen_language,
         } = state;
+        let language = chosen_language.unwrap_or_else(Language::of_system);
+        if let Err(err) = slint::select_bundled_translation(language.code()) {
+            log::error!("The panel does not know {}: {err}", language.name());
+        }
+        let names = Language::all().map(Language::name);
+        let names: Vec<SharedString> = std::iter::once(language.text("Automatic"))
+            .chain(names)
+            .map(Into::into)
+            .collect();
+        self.ui.set_languages(ModelRc::from(names.as_slice()));
+        let index = Language::all().position(|language| Some(language) == chosen_language);
+        self.ui
+            .set_language(index.map_or(0, |index| index as i32 + 1));
         self.ui.set_distance(settings.distance);
         self.ui.set_screen_size(settings.scale);
         self.ui.set_x_curvature(settings.x_curvature);
@@ -181,7 +205,7 @@ impl Panel {
         let source = match source {
             Source::Katanga => format!("Katanga · {}", STEREO_MODES[index].1),
             Source::Desktop => format!("Desktop · {}", STEREO_MODES[index].1),
-            Source::Nothing => "No picture".to_owned(),
+            Source::Nothing => language.text("No picture").to_owned(),
         };
         self.ui.set_source(source.into());
     }
@@ -401,6 +425,7 @@ mod tests {
             settings: crate::config::AppConfig::default().settings(),
             source: Source::Katanga,
             stereo_mode: StereoMode::FullSbs,
+            language: Some(Language::ENGLISH),
         };
         panel.handle(PanelEvent::State(state));
         assert_eq!(panel.ui.get_source(), "Katanga · Full SBS");
@@ -408,8 +433,29 @@ mod tests {
         assert_eq!(shared.picture.lock().unwrap().changed, Some(Area::PANEL));
         save("screen", &panel);
 
-        // Drag the distance.
         panel.handle(PanelEvent::Opened((360.0, 280.0)));
+        // The handle is where the input thread takes it to be.
+        let (right, bottom) = super::super::HANDLE;
+        for (position, inside) in [
+            ((1.0, 1.0), true),
+            ((200.0, 40.0), true),
+            ((right - 1.0, bottom - 1.0), true),
+            ((right + 1.0, 40.0), false),
+            ((200.0, bottom + 1.0), false),
+        ] {
+            panel.handle(PanelEvent::Move(position));
+            panel.handle(PanelEvent::Press(position));
+            assert_eq!(panel.ui.get_moving(), inside, "{position:?}");
+            if position == (200.0, 40.0) {
+                settle(&mut panel, "moving");
+                save("moving", &panel);
+            }
+            panel.handle(PanelEvent::Release(position));
+            assert!(!panel.ui.get_moving());
+        }
+        settle(&mut panel, "let go");
+
+        // Drag the distance.
         panel.handle(PanelEvent::Move((200.0, 196.0)));
         panel.handle(PanelEvent::Press((200.0, 196.0)));
         settle(&mut panel, "pressing");
@@ -469,7 +515,7 @@ mod tests {
         panel.ui.on_quit(move || asked.set(true));
         click(&mut panel, 600.0, 102.0);
         settle(&mut panel, "switching the page");
-        click(&mut panel, 630.0, 350.0);
+        click(&mut panel, 630.0, 407.0);
         assert!(!quit.get(), "quits without asking");
         settle(&mut panel, "asking");
         save("system", &panel);
@@ -477,10 +523,10 @@ mod tests {
         panel.handle(PanelEvent::Closed);
         panel.handle(PanelEvent::Opened((360.0, 280.0)));
         settle(&mut panel, "opened again");
-        click(&mut panel, 630.0, 350.0);
+        click(&mut panel, 630.0, 407.0);
         assert!(!quit.get(), "quits without asking");
         settle(&mut panel, "asking");
-        click(&mut panel, 630.0, 350.0);
+        click(&mut panel, 630.0, 407.0);
         assert!(quit.get());
 
         let closed = Rc::new(Cell::new(false));
@@ -494,6 +540,87 @@ mod tests {
         save("admin", &panel);
         panel.handle(PanelEvent::Opened((360.0, 280.0)));
         assert!(!panel.ui.get_needs_admin());
+    }
+
+    /// Writes `target/overlay-de-*.png` to look at.
+    #[test]
+    fn panel_speaks_every_language() {
+        let shared = Arc::new(Shared::new());
+        shared.hotkey_works.store(true, Ordering::Relaxed);
+        let mut panel = Panel::new(shared).unwrap();
+        let mut settings = crate::config::AppConfig::default().settings();
+        settings.distance = 20.5;
+        let state = |language| {
+            PanelEvent::State(PanelState {
+                settings,
+                source: Source::Nothing,
+                stereo_mode: StereoMode::Mono,
+                language,
+            })
+        };
+        let mut pictures = vec![];
+        for (index, language) in Language::all().enumerate() {
+            panel.handle(PanelEvent::Opened((360.0, 270.0)));
+            panel.handle(state(Some(language)));
+            assert_eq!(panel.ui.get_language(), index as i32 + 1);
+            assert_eq!(panel.ui.get_source(), language.text("No picture"));
+            for (page, name) in ["screen", "picture", "system"].into_iter().enumerate() {
+                panel.ui.set_page(page as i32);
+                settle(&mut panel, name);
+                let picture: Vec<[u8; 4]> = bytemuck::cast_slice(&panel.pixels).to_vec();
+                assert!(!pictures.contains(&picture), "{name} is the same");
+                pictures.push(picture);
+                save(&format!("{}-{name}", language.code()), &panel);
+            }
+            panel.ui.set_choosing_language(true);
+            settle(&mut panel, "languages");
+            save(&format!("{}-languages", language.code()), &panel);
+            panel.handle(PanelEvent::Blocked);
+            settle(&mut panel, "admin");
+            save(&format!("{}-admin", language.code()), &panel);
+            panel.handle(PanelEvent::Hint);
+            std::thread::sleep(FADE_TIME);
+            settle(&mut panel, "hint");
+            save(&format!("{}-hint", language.code()), &panel);
+        }
+        panel.handle(state(None));
+        assert_eq!(panel.ui.get_language(), 0);
+        assert_eq!(
+            panel.ui.get_source(),
+            Language::of_system().text("No picture")
+        );
+
+        // There is room for many more, and Windows has the letters.
+        const ROOM: usize = 18;
+        assert!(Language::all().count() < ROOM);
+        let names = [
+            "Automatisch",
+            "English",
+            "Deutsch",
+            "Français",
+            "Español",
+            "Italiano",
+            "Português (Brasil)",
+            "Polski",
+            "Čeština",
+            "Türkçe",
+            "Русский",
+            "Українська",
+            "日本語",
+            "한국어",
+            "简体中文",
+            "繁體中文",
+            "العربية",
+            "ไทย",
+        ]
+        .map(SharedString::from);
+        assert_eq!(names.len(), ROOM);
+        panel.handle(PanelEvent::Opened((360.0, 270.0)));
+        assert!(!panel.ui.get_choosing_language());
+        panel.ui.set_languages(ModelRc::from(names.as_slice()));
+        panel.ui.set_choosing_language(true);
+        settle(&mut panel, "many languages");
+        save("many-languages", &panel);
     }
 
     #[test]
@@ -511,7 +638,14 @@ mod tests {
         save("hint", &panel);
         let visible = |panel: &Panel| panel.pixels.iter().filter(|pixel| pixel.alpha > 0).count();
         let share = visible(&panel) as f32 / panel.pixels.len() as f32;
-        assert!((0.05..0.25).contains(&share), "{share}");
+        assert!((0.02..0.1).contains(&share), "{share}");
+        // In the upper right corner.
+        for (index, pixel) in panel.pixels.iter().enumerate() {
+            let (x, y) = (index as u32 % PANEL_PIXELS.0, index as u32 / PANEL_PIXELS.0);
+            if x < PANEL_PIXELS.0 * 2 / 5 || y > PANEL_PIXELS.1 / 10 {
+                assert_eq!(pixel.alpha, 0, "{x} {y}");
+            }
+        }
 
         // Opening the overlay replaces it.
         panel.handle(PanelEvent::Opened((360.0, 280.0)));
@@ -544,6 +678,7 @@ mod tests {
             settings,
             source: Source::Desktop,
             stereo_mode: StereoMode::Mono,
+            language: Some(Language::ENGLISH),
         }));
         panel.draw();
         assert_eq!(commands.try_iter().count(), 0, "only the user sends");
@@ -599,13 +734,37 @@ mod tests {
         ));
         click(&mut panel, 600.0, 102.0);
         panel.draw();
-        click(&mut panel, 620.0, 182.0);
+        click(&mut panel, 620.0, 179.0);
         assert!(matches!(commands.try_recv(), Ok(AppCommands::Reload)));
-        click(&mut panel, 620.0, 266.0);
+        click(&mut panel, 620.0, 255.0);
         assert!(matches!(
             commands.try_recv(),
             Ok(AppCommands::ResetSettings)
         ));
+        // The automatic choice, then every language.
+        let choices = std::iter::once(None).chain(Language::all().map(Some));
+        for (index, choice) in choices.enumerate() {
+            click(&mut panel, 620.0, 331.0);
+            assert!(panel.ui.get_choosing_language());
+            panel.draw();
+            // Next to the choices: what is below stays untouched.
+            click(&mut panel, 90.0, 520.0);
+            assert!(commands.try_recv().is_err());
+            let (column, row) = (index % 3, index / 3);
+            let x = 138.0 + 222.0 * column as f32;
+            click(&mut panel, x, 172.0 + 62.0 * row as f32);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(AppCommands::SetLanguage(language)) if language == choice
+            ));
+            assert!(!panel.ui.get_choosing_language());
+            panel.draw();
+        }
+        click(&mut panel, 620.0, 331.0);
+        panel.draw();
+        click(&mut panel, 640.0, 100.0);
+        assert!(!panel.ui.get_choosing_language());
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

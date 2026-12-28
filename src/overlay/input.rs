@@ -846,6 +846,7 @@ mod tests {
             events,
             commands: channel().0,
             shared: Arc::new(crate::overlay::Shared::new()),
+            moving: Cell::new(false),
         })
         .unwrap();
         // A click brings the game to the front, as it would be while playing.
