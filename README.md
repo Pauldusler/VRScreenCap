@@ -27,6 +27,8 @@ Recentering can also be triggered by selecting the proper options from the menu 
 
 **ATTENTION**: VRScreenCap doesn't open any window on the desktop, it only appears as a tray icon (and in your VR runtime's dashboard).
 
+Only one instance runs at a time. Starting the same program again changes nothing. Another version, other launch parameters or administrator rights replace the running instance.
+
 ### Closing it from another program
 Please avoid killing the process, it would not get to release its VR and graphics resources. Send `WM_CLOSE` instead and give it a few seconds to shut down, for example with `taskkill /IM vr-screen-cap.exe` (without `/F`) or in .NET:
 ```csharp

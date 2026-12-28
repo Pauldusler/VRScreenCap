@@ -830,7 +830,7 @@ mod tests {
     fn vr_runtime_accepts_the_layer() {
         use crate::engine::{vr::enable_xr_runtime, WgpuLoader};
 
-        let state = std::sync::Mutex::new(crate::utils::commands::AppState { message: None });
+        let state = std::sync::Mutex::new(crate::utils::commands::AppState::default());
         let mut xr = enable_xr_runtime(&state).unwrap();
         println!(
             "{}: cylinders {}, up to {:?}",

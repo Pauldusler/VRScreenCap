@@ -14,6 +14,8 @@ pub(crate) enum AppCommands {
     ToggleSettings(ToggleSetting),
     SetStereoMode(StereoMode),
     ToggleOverlay,
+    /// Tells again how to open the overlay.
+    ShowHint,
     /// `changing` means that more of them follow, as while dragging a slider.
     ApplySettings {
         settings: ScreenSettings,
@@ -39,8 +41,13 @@ pub(crate) struct AppContext {
     pub tray: Option<TrayItem>,
 }
 
+#[derive(Default)]
 pub(crate) struct AppState {
     pub message: Option<&'static AppCommands>,
+    /// The only instance, not one that may still have to end.
+    pub running: bool,
+    /// The main loop has ended or is about to.
+    pub quitting: bool,
 }
 
 impl AppState {
@@ -55,16 +62,9 @@ pub(crate) struct RecenterRequest {
 }
 
 impl AppContext {
-    pub fn new(language: Language) -> anyhow::Result<Self> {
-        let state = Arc::new(Mutex::new(AppState { message: None }));
-
+    pub fn new(state: Arc<Mutex<AppState>>, language: Language) -> anyhow::Result<Self> {
         #[cfg(not(target_os = "android"))]
         let tray = tray::build_tray(&state, language)?;
-
-        #[cfg(target_os = "windows")]
-        if let Err(err) = super::close_window::open(&state) {
-            log::warn!("Other programs cannot close VRScreenCap gracefully: {err:#}");
-        }
 
         Ok(Self {
             state,

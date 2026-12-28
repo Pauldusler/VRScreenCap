@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::Context;
 use windows::{
-    core::w,
+    core::{w, PCWSTR},
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::WindowsAndMessaging::{
@@ -23,7 +23,12 @@ use windows::{
     },
 };
 
-use super::commands::{AppCommands, AppState};
+use super::{
+    commands::{AppCommands, AppState},
+    single_instance,
+};
+
+pub(super) const CLASS: PCWSTR = w!("VRScreenCapCloseWindow");
 
 thread_local!(static STATE: RefCell<Option<Arc<Mutex<AppState>>>> = RefCell::new(None));
 
@@ -52,7 +57,7 @@ pub(crate) fn open(state: &Arc<Mutex<AppState>>) -> anyhow::Result<()> {
 fn create() -> anyhow::Result<HWND> {
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
-        lpszClassName: w!("VRScreenCapCloseWindow"),
+        lpszClassName: CLASS,
         ..Default::default()
     };
     let window = unsafe {
@@ -76,8 +81,11 @@ fn create() -> anyhow::Result<HWND> {
         return Err(windows::core::Error::from_win32()).context("Cannot create the close window");
     }
     // Also for programs without administrator rights if we have them.
-    if let Err(err) = unsafe { ChangeWindowMessageFilterEx(window, WM_CLOSE, MSGFLT_ALLOW, None) } {
-        log::warn!("Only administrators can close VRScreenCap gracefully: {err}");
+    for message in [WM_CLOSE, single_instance::ASK] {
+        let allowed = unsafe { ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None) };
+        if let Err(err) = allowed {
+            log::warn!("Only administrators can close VRScreenCap gracefully: {err}");
+        }
     }
     unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
     Ok(window)
@@ -99,6 +107,14 @@ extern "system" fn window_proc(
         // The window stays, the main loop shuts everything down.
         return LRESULT(0);
     }
+    if message == single_instance::ASK {
+        let answer = STATE.with(|cell| {
+            let state = cell.borrow();
+            let mut state = state.as_ref()?.lock().ok()?;
+            Some(single_instance::answer(wparam.0, lparam.0 != 0, &mut state))
+        });
+        return LRESULT(answer.unwrap_or_default() as isize);
+    }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
@@ -114,9 +130,9 @@ mod tests {
 
     #[test]
     fn close_message_quits_the_app() {
-        let state = Arc::new(Mutex::new(AppState { message: None }));
+        let state = Arc::new(Mutex::new(AppState::default()));
         open(&state).unwrap();
-        let window = unsafe { FindWindowW(w!("VRScreenCapCloseWindow"), None) };
+        let window = unsafe { FindWindowW(CLASS, None) };
         assert_ne!(window.0, 0);
 
         // What .NET requires of a main window.

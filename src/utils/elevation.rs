@@ -19,7 +19,7 @@ use windows::{
 
 use super::commands::{AppCommands, AppState};
 
-const WAIT_ARGUMENT: &str = "--wait-for-process";
+pub(super) const WAIT_ARGUMENT: &str = "--wait-for-process";
 const WAIT_LIMIT_MS: u32 = 15_000;
 
 /// Whether this process runs as administrator.

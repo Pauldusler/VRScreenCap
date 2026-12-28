@@ -276,6 +276,10 @@ impl HintTimer {
         self.due = false;
     }
 
+    pub fn show_again(&mut self) {
+        self.due = true;
+    }
+
     pub fn source_is(&mut self, source: Source, now: Instant) {
         if source != Source::Katanga {
             return;
@@ -525,6 +529,8 @@ mod tests {
         assert!(play(&mut hint, 0, 1, Source::Desktop).is_empty());
         hint.overlay_opened();
         assert!(play(&mut hint, 1, 9, Source::Desktop).is_empty());
+        hint.show_again();
+        assert_eq!(play(&mut hint, 9, 12, Source::Desktop), [9.0]);
     }
 
     #[test]

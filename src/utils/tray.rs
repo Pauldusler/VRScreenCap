@@ -109,7 +109,7 @@ mod tests {
     #[test]
     #[ignore]
     fn tray_icon_can_be_replaced() {
-        let state = Arc::new(Mutex::new(AppState { message: None }));
+        let state = Arc::new(Mutex::new(AppState::default()));
         let mut tray = Some(build_tray(&state, Language::ENGLISH).unwrap());
         for language in Language::all().chain(Language::all()) {
             let start = std::time::Instant::now();

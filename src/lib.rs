@@ -98,9 +98,22 @@ pub fn launch() {
         log::error!("Failed to setup logging: {}", err);
     }
 
+    let app_state = Arc::new(Mutex::new(AppState::default()));
     #[cfg(target_os = "windows")]
-    if let Some(process) = AppConfig::parse().wait_for_process {
-        utils::elevation::wait_for_process(process);
+    {
+        // Ends the program if the arguments are wrong, before anything happens to a
+        // running instance.
+        let config = AppConfig::parse();
+        // First, because another instance may be starting as well.
+        if let Err(err) = utils::close_window::open(&app_state) {
+            log::warn!("Other programs cannot close VRScreenCap gracefully: {err:#}");
+        }
+        if let Some(process) = config.wait_for_process {
+            utils::elevation::wait_for_process(process);
+        }
+        if !utils::single_instance::claim(&app_state) {
+            return;
+        }
     }
 
     try_elevate_priority();
@@ -127,7 +140,7 @@ pub fn launch() {
     let settings_file = Settings::load(AppConfig::parse().config_file.is_some());
     let language = settings_file.language().unwrap_or_else(Language::of_system);
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-    let mut app = match AppContext::new(language) {
+    let mut app = match AppContext::new(app_state, language) {
         Ok(app) => app,
         Err(err) => {
             log::error!("Failed to create app context: {}", err);
@@ -177,6 +190,9 @@ pub fn launch() {
     ) {
         log::error!("VRScreenCap closed unexpectedly with an error: {}", err);
     }
+    if let Ok(mut state) = app.state.lock() {
+        state.quitting = true;
+    };
 }
 
 #[cfg_attr(feature = "profiling", profiling::function)]
@@ -761,6 +777,10 @@ fn run(
                 let changed = match command {
                     AppCommands::Quit => {
                         log::info!("Qutting app manually...");
+                        // Closing takes a moment.
+                        if let Ok(mut state) = app_state.lock() {
+                            state.quitting = true;
+                        }
                         break 'render_loop;
                     }
                     AppCommands::Reload => {
@@ -830,6 +850,11 @@ fn run(
                         if let Some(overlay) = overlay {
                             overlay.toggle();
                         }
+                        None
+                    }
+                    #[cfg(target_os = "windows")]
+                    AppCommands::ShowHint => {
+                        hint.show_again();
                         None
                     }
                     #[cfg(target_os = "windows")]
