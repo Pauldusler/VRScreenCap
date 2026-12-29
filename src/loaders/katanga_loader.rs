@@ -34,7 +34,7 @@ use crate::{
 };
 
 use super::{
-    katanga_capture::{CaptureRing, CopyTarget, FrameReadyEvent, KatangaCapture},
+    katanga_capture::{CaptureRing, CopyTarget, FrameSignal, KatangaCapture},
     CaptureSource, Loader, TextureSource,
 };
 
@@ -133,16 +133,19 @@ impl KatangaLoaderContext {
         if self.frame_sync == FrameSync::Direct && !self.pacing_stats {
             return Ok(None);
         }
-        let Some(frame_ready) = FrameReadyEvent::open() else {
+        let Some(signal) = FrameSignal::open(self.pacing_stats) else {
             log::info!("The game offers no frame signal, showing the shared texture directly");
             return Ok(None);
         };
 
+        let waits_for_gpu = signal.waits_for_gpu;
         let (mode, target, slots) = match self.frame_sync {
             FrameSync::Direct => (PacingMode::Latest, None, vec![]),
             FrameSync::Buffered => {
                 let d3d11_device = &self.d3d11.as_ref().context("No D3D11 device found")?.device;
-                let ring = CaptureRing::new(d3d11_device, &source)?;
+                // The time the GPU takes fluctuates more than the submissions of the game.
+                let limit = if waits_for_gpu { 4 } else { 3 };
+                let ring = CaptureRing::new(d3d11_device, &source, limit)?;
                 let slots = ring
                     .handles
                     .iter()
@@ -159,17 +162,21 @@ impl KatangaLoaderContext {
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let target = CopyTarget::new(d3d11_device, source, ring)?;
-                (PacingMode::Buffered, Some(target), slots)
+                (PacingMode::Buffered { limit }, Some(target), slots)
             }
         };
         let feed = Arc::new(FrameFeed::new(mode, self.pacing_stats));
         self.capture = Some(KatangaCapture::start(
-            frame_ready,
+            signal,
             target,
             feed.clone(),
             self.capture_delay,
         )?);
-        log::info!("Following the game's frame signal, mode {:?}", mode);
+        log::info!(
+            "Following the game's frame signal, mode {:?}, frames are {}",
+            mode,
+            if waits_for_gpu { "drawn" } else { "submitted" }
+        );
         Ok(Some(CaptureSource { feed, slots }))
     }
 }

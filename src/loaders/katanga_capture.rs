@@ -1,5 +1,9 @@
 //! Copies the shared Katanga texture whenever the game signals a new frame.
 //!
+//! UU3D signals a frame when it is submitted. If the GPU is behind, a copy made then
+//! overtakes the drawing and gets the previous frame. The plugin in `uu3d-plugin`
+//! therefore signals once more when the frame is drawn.
+//!
 //! The copies run on a D3D11 device of our own: the Vulkan queue is shared with
 //! the OpenXR runtime and must not be used from a second thread.
 
@@ -13,7 +17,7 @@ use std::{
 use anyhow::{bail, Context};
 use thread_priority::{set_current_thread_priority, ThreadPriority};
 use windows::{
-    core::{w, ComInterface},
+    core::{w, ComInterface, PCWSTR},
     Win32::{
         Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
         Graphics::{
@@ -25,22 +29,29 @@ use windows::{
             Dxgi::{IDXGIDevice, IDXGIResource},
         },
         System::Threading::{
-            CreateEventW, OpenEventW, SetEvent, WaitForMultipleObjects, INFINITE,
-            SYNCHRONIZATION_SYNCHRONIZE,
+            CreateEventW, OpenEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+            INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
         },
     },
 };
 
 use crate::frame_pacer::{Decimator, FrameFeed, SlotLease, SlotPool};
 
-/// Three waiting, one shown, one still read by the GPU, one being written.
-const SLOT_COUNT: usize = 6;
+/// Slots besides those of waiting frames: one shown, one still read by the GPU, one
+/// being written.
+const EXTRA_SLOTS: usize = 3;
 
 struct OwnedHandle(HANDLE);
 
 impl OwnedHandle {
     fn new_event() -> anyhow::Result<Self> {
         Ok(Self(unsafe { CreateEventW(None, false, false, None) }?))
+    }
+
+    fn open_event(name: PCWSTR) -> Option<Self> {
+        unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, name) }
+            .ok()
+            .map(Self)
     }
 }
 
@@ -51,19 +62,36 @@ impl Drop for OwnedHandle {
 }
 
 /// The game's per-frame signal, if it offers one.
-pub struct FrameReadyEvent(OwnedHandle);
+pub struct FrameSignal {
+    /// Time to copy.
+    ready: OwnedHandle,
+    /// Comes before `ready`, when the GPU has yet to draw the frame. Only to measure
+    /// how long that takes.
+    submitted: Option<OwnedHandle>,
+    /// `ready` means drawn, not only submitted.
+    pub waits_for_gpu: bool,
+}
 
-impl FrameReadyEvent {
-    pub fn open() -> Option<Self> {
-        unsafe {
-            OpenEventW(
-                SYNCHRONIZATION_SYNCHRONIZE,
-                false,
-                w!("Local\\KatangaFrameReady"),
-            )
+impl FrameSignal {
+    pub fn open(measure: bool) -> Option<Self> {
+        let submitted = OwnedHandle::open_event(w!("Local\\KatangaFrameReady"));
+        let signal = match OwnedHandle::open_event(w!("Local\\KatangaFrameDrawn")) {
+            Some(drawn) => Self {
+                ready: drawn,
+                submitted: submitted.filter(|_| measure),
+                waits_for_gpu: true,
+            },
+            None => Self {
+                ready: submitted?,
+                submitted: None,
+                waits_for_gpu: false,
+            },
+        };
+        // Set by frames from before anybody was listening.
+        for event in std::iter::once(&signal.ready).chain(&signal.submitted) {
+            unsafe { WaitForSingleObject(event.0, 0) };
         }
-        .ok()
-        .map(|handle| Self(OwnedHandle(handle)))
+        Some(signal)
     }
 }
 
@@ -74,7 +102,12 @@ pub struct CaptureRing {
 }
 
 impl CaptureRing {
-    pub fn new(device: &ID3D11Device, source: &ID3D11Texture2D) -> anyhow::Result<Self> {
+    /// Room for up to `waiting` frames that are not shown yet.
+    pub fn new(
+        device: &ID3D11Device,
+        source: &ID3D11Texture2D,
+        waiting: usize,
+    ) -> anyhow::Result<Self> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut desc) };
         if desc.SampleDesc.Count != 1 {
@@ -85,11 +118,12 @@ impl CaptureRing {
         desc.CPUAccessFlags = Default::default();
         desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED.0 as u32;
 
+        let slots = waiting + EXTRA_SLOTS;
         let mut ring = Self {
-            textures: Vec::with_capacity(SLOT_COUNT),
-            handles: Vec::with_capacity(SLOT_COUNT),
+            textures: Vec::with_capacity(slots),
+            handles: Vec::with_capacity(slots),
         };
-        for _ in 0..SLOT_COUNT {
+        for _ in 0..slots {
             let mut texture = None;
             unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
             let texture = texture.context("No capture texture created")?;
@@ -101,6 +135,13 @@ impl CaptureRing {
     }
 }
 
+struct PendingCopy {
+    /// Reached by the fence when the copy is done.
+    fence_value: u64,
+    slot: Arc<SlotLease>,
+    started: Instant,
+}
+
 /// The GPU side of a capture. Without it, frames are only counted.
 pub struct CopyTarget {
     context: ID3D11DeviceContext4,
@@ -110,7 +151,7 @@ pub struct CopyTarget {
     fence: ID3D11Fence,
     fence_value: u64,
     fence_event: OwnedHandle,
-    pending: VecDeque<(u64, Arc<SlotLease>)>,
+    pending: VecDeque<PendingCopy>,
 }
 
 impl CopyTarget {
@@ -155,6 +196,7 @@ impl CopyTarget {
             }
         };
         self.fence_value += 1;
+        let started = Instant::now();
         unsafe {
             self.context
                 .CopyResource(&self.ring.textures[slot.index()], &self.source);
@@ -163,7 +205,11 @@ impl CopyTarget {
             self.fence
                 .SetEventOnCompletion(self.fence_value, self.fence_event.0)?;
         }
-        self.pending.push_back((self.fence_value, slot));
+        self.pending.push_back(PendingCopy {
+            fence_value: self.fence_value,
+            slot,
+            started,
+        });
         Ok(())
     }
 
@@ -175,10 +221,11 @@ impl CopyTarget {
         while self
             .pending
             .front()
-            .map_or(false, |(value, _)| *value <= completed)
+            .is_some_and(|copy| copy.fence_value <= completed)
         {
-            if let Some((_, slot)) = self.pending.pop_front() {
-                feed.push(Some(slot));
+            if let Some(copy) = self.pending.pop_front() {
+                feed.mark_copied(copy.started.elapsed());
+                feed.push(Some(copy.slot));
             }
         }
         Ok(())
@@ -193,7 +240,7 @@ pub struct KatangaCapture {
 
 impl KatangaCapture {
     pub fn start(
-        frame_ready: FrameReadyEvent,
+        signal: FrameSignal,
         mut target: Option<CopyTarget>,
         feed: Arc<FrameFeed>,
         delay: Duration,
@@ -206,8 +253,7 @@ impl KatangaCapture {
                 if set_current_thread_priority(ThreadPriority::Max).is_err() {
                     log::warn!("Failed to raise the capture thread priority");
                 }
-                if let Err(err) = capture(&frame_ready, target.as_mut(), &feed, delay, &worker_stop)
-                {
+                if let Err(err) = capture(&signal, target.as_mut(), &feed, delay, &worker_stop) {
                     log::error!(
                         "Capture stopped, showing the shared texture directly: {}",
                         err
@@ -233,27 +279,49 @@ impl Drop for KatangaCapture {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Wake {
+    Stop,
+    Submitted,
+    Frame,
+    Copied,
+}
+
 fn capture(
-    frame_ready: &FrameReadyEvent,
+    signal: &FrameSignal,
     mut target: Option<&mut CopyTarget>,
     feed: &FrameFeed,
     delay: Duration,
     stop: &OwnedHandle,
 ) -> anyhow::Result<()> {
-    const STOP: u32 = WAIT_OBJECT_0.0;
-    const FRAME: u32 = STOP + 1;
-    const COPIED: u32 = STOP + 2;
-
-    let mut events = vec![stop.0, frame_ready.0 .0];
-    events.extend(target.as_ref().map(|target| target.fence_event.0));
+    // If several are set, the first one counts.
+    let (wakes, events): (Vec<_>, Vec<_>) = [
+        Some((Wake::Stop, stop.0)),
+        signal
+            .submitted
+            .as_ref()
+            .map(|event| (Wake::Submitted, event.0)),
+        Some((Wake::Frame, signal.ready.0)),
+        target
+            .as_ref()
+            .map(|target| (Wake::Copied, target.fence_event.0)),
+    ]
+    .into_iter()
+    .flatten()
+    .unzip();
     let mut decimator = Decimator::default();
 
     loop {
-        match unsafe { WaitForMultipleObjects(&events, false, INFINITE) }.0 {
-            STOP => return Ok(()),
-            FRAME => {
+        let set = unsafe { WaitForMultipleObjects(&events, false, INFINITE) }.0;
+        match wakes.get(set.wrapping_sub(WAIT_OBJECT_0.0) as usize) {
+            Some(Wake::Stop) => return Ok(()),
+            Some(Wake::Submitted) => feed.mark_submitted(Instant::now()),
+            Some(Wake::Frame) => {
                 let now = Instant::now();
                 feed.mark_source(now);
+                if signal.submitted.is_some() {
+                    feed.mark_drawn(now);
+                }
                 if !decimator.accept(now, feed.headset_period()) {
                     continue;
                 }
@@ -267,12 +335,12 @@ fn capture(
                     None => feed.push(None),
                 }
             }
-            COPIED => {
+            Some(Wake::Copied) => {
                 if let Some(target) = target.as_mut() {
                     target.publish_finished(feed)?;
                 }
             }
-            _ => return Err(windows::core::Error::from_win32()).context("Waiting for frames"),
+            None => return Err(windows::core::Error::from_win32()).context("Waiting for frames"),
         }
     }
 }
@@ -314,6 +382,13 @@ mod tests {
     /// render loop with its own content, across the shared handles.
     #[test]
     fn signalled_frames_arrive_with_their_content() {
+        for measure in [false, true] {
+            play_game(measure);
+        }
+    }
+
+    /// With `measure`, the game also signals when it submits a frame.
+    fn play_game(measure: bool) {
         let (Some(game), Some(viewer)) = (device(), device()) else {
             eprintln!("no D3D11 hardware device, skipping");
             return;
@@ -352,14 +427,19 @@ mod tests {
             let mut source: Option<ID3D11Texture2D> = None;
             viewer.OpenSharedResource(handle, &mut source).unwrap();
             let source = source.unwrap();
-            let ring = CaptureRing::new(&viewer, &source).unwrap();
+            let ring = CaptureRing::new(&viewer, &source, 3).unwrap();
             let slot_handles = ring.handles.clone();
             let target = CopyTarget::new(&viewer, source, ring).unwrap();
 
             let signal = CreateEventW(None, false, false, None).unwrap();
-            let feed = Arc::new(FrameFeed::new(PacingMode::Buffered, false));
+            let submitted = measure.then(|| CreateEventW(None, false, false, None).unwrap());
+            let feed = Arc::new(FrameFeed::new(PacingMode::Buffered { limit: 3 }, false));
             let capture = KatangaCapture::start(
-                FrameReadyEvent(OwnedHandle(signal)),
+                FrameSignal {
+                    ready: OwnedHandle(signal),
+                    submitted: submitted.map(OwnedHandle),
+                    waits_for_gpu: true,
+                },
                 Some(target),
                 feed.clone(),
                 Duration::ZERO,
@@ -400,7 +480,10 @@ mod tests {
                 let color = [0.0, 0.0, f32::from(value) / 255.0, 1.0];
                 game_context.ClearRenderTargetView(&view, &color);
                 game_context.Flush();
-                // Let the draw finish: the signal itself only means "submitted".
+                if let Some(submitted) = submitted {
+                    SetEvent(submitted).unwrap();
+                }
+                // Let the draw finish, as the signal does not wait for it here.
                 std::thread::sleep(Duration::from_millis(5));
                 SetEvent(signal).unwrap();
                 std::thread::sleep(Duration::from_millis(10));

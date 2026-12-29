@@ -8,24 +8,25 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
 };
 
-/// Waiting frames from which on the oldest ones are skipped.
-const OVERFLOW_DEPTH: usize = 3;
 /// Hard limit while nobody consumes frames (headset idle).
 const MAX_DEPTH: usize = 8;
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
 /// Longer gaps are pauses (loading, menu), not pacing.
 const PAUSE_GAP: Duration = Duration::from_millis(250);
+/// What is drawn within this time after a copy was requested still gets into it.
+const COPY_START: Duration = Duration::from_micros(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacingMode {
-    /// Smooth out jitter through the queue.
-    Buffered,
+    /// Smooth out jitter through the queue. With `limit` frames waiting, the oldest
+    /// is skipped; fluctuations of up to `limit - 2` frames cost nothing.
+    Buffered { limit: usize },
     /// Newest frame wins; mirrors what sampling the shared texture directly does.
     Latest,
 }
@@ -79,10 +80,12 @@ impl<T> FramePacer<T> {
         }
 
         let keep = match self.mode {
-            // One frame stays queued after showing one: half way between
-            // running empty and overflowing again.
-            PacingMode::Buffered if depth >= OVERFLOW_DEPTH => 2,
-            PacingMode::Buffered => depth,
+            // Frames piled up while nobody consumed them. One stays queued after showing
+            // one, so it does not run empty right away. If that is not enough, every
+            // repeat adds one.
+            PacingMode::Buffered { limit } if depth > limit => 2,
+            PacingMode::Buffered { limit } if depth == limit => limit - 1,
+            PacingMode::Buffered { .. } => depth,
             PacingMode::Latest => 1,
         };
         while self.queue.len() > keep {
@@ -148,34 +151,28 @@ impl Decimator {
     }
 }
 
-/// Mean, deviation and maximum of a series of intervals.
+/// Mean, deviation and maximum of a series of durations.
 #[derive(Default)]
-struct IntervalStats {
-    last: Option<Instant>,
+struct DurationStats {
     count: u32,
     sum: f64,
     sum_squares: f64,
     max: f64,
 }
 
-impl IntervalStats {
-    fn mark(&mut self, now: Instant) {
-        if let Some(last) = self.last.replace(now) {
-            let gap = now.duration_since(last);
-            if gap <= PAUSE_GAP {
-                let ms = gap.as_secs_f64() * 1000.0;
-                self.count += 1;
-                self.sum += ms;
-                self.sum_squares += ms * ms;
-                self.max = self.max.max(ms);
-            }
+impl DurationStats {
+    fn add(&mut self, duration: Duration) {
+        if duration <= PAUSE_GAP {
+            let ms = duration.as_secs_f64() * 1000.0;
+            self.count += 1;
+            self.sum += ms;
+            self.sum_squares += ms * ms;
+            self.max = self.max.max(ms);
         }
     }
 
     fn take_summary(&mut self) -> String {
-        let last = self.last;
         let stats = std::mem::take(self);
-        self.last = last;
         if stats.count == 0 {
             return "none".into();
         }
@@ -186,6 +183,77 @@ impl IntervalStats {
             mean,
             variance.sqrt(),
             stats.max
+        )
+    }
+}
+
+/// The same for the time between events.
+#[derive(Default)]
+struct IntervalStats {
+    last: Option<Instant>,
+    gaps: DurationStats,
+}
+
+impl IntervalStats {
+    fn mark(&mut self, now: Instant) {
+        if let Some(last) = self.last.replace(now) {
+            self.gaps.add(now.duration_since(last));
+        }
+    }
+}
+
+/// How far the GPU is behind the game, and what that would do to copies made as soon as
+/// a frame is submitted.
+#[derive(Default)]
+struct DrawingStats {
+    /// Frames that are not known to be drawn yet.
+    pending: VecDeque<Instant>,
+    last_submitted: Option<Instant>,
+    last_time: Duration,
+    times: DurationStats,
+    drawn: u64,
+    /// The frames such copies would have got the last two times.
+    copied: Option<(u64, u64)>,
+    uneven: u32,
+}
+
+impl DrawingStats {
+    fn submitted(&mut self, now: Instant) {
+        let (before, last) = self.copied.unwrap_or((self.drawn, self.drawn));
+        self.uneven += u32::from(self.copied.is_some() && last != before + 1);
+        self.copied = Some((last, self.drawn));
+        self.last_submitted = Some(now);
+        self.pending.push_back(now);
+        if self.pending.len() > MAX_DEPTH {
+            self.pending.pop_front();
+        }
+    }
+
+    fn drawn(&mut self, now: Instant) {
+        self.drawn += 1;
+        if let (Some((_, copied)), Some(submitted)) = (&mut self.copied, self.last_submitted) {
+            if now.duration_since(submitted) < COPY_START {
+                *copied = self.drawn;
+            }
+        }
+        // More than one is pending if the GPU is a whole frame behind, but also if a
+        // signal got lost. The GPU does not fall behind that much all of a sudden.
+        let nearest = (self.pending.iter())
+            .map(|&submitted| now.duration_since(submitted))
+            .enumerate()
+            .min_by_key(|(_, time)| time.abs_diff(self.last_time));
+        if let Some((index, time)) = nearest {
+            self.pending.drain(..=index);
+            self.last_time = time;
+            self.times.add(time);
+        }
+    }
+
+    fn take_summary(&mut self) -> String {
+        format!(
+            "{}, uneven without waiting for it {}",
+            self.times.take_summary(),
+            std::mem::take(&mut self.uneven)
         )
     }
 }
@@ -241,8 +309,11 @@ struct FeedState {
     pacer: FramePacer<FeedFrame>,
     source: IntervalStats,
     headset: IntervalStats,
+    drawing: DrawingStats,
+    copying: DurationStats,
     last_display_time_ns: Option<i64>,
     missed: u64,
+    unfinished: u64,
     last_report: Instant,
 }
 
@@ -250,6 +321,8 @@ struct FeedState {
 pub struct FrameFeed {
     state: Mutex<FeedState>,
     headset_period_ns: AtomicU64,
+    /// Headset frames the GPU is still working on.
+    rendering: AtomicU32,
     report: bool,
 }
 
@@ -260,11 +333,15 @@ impl FrameFeed {
                 pacer: FramePacer::new(mode),
                 source: IntervalStats::default(),
                 headset: IntervalStats::default(),
+                drawing: DrawingStats::default(),
+                copying: DurationStats::default(),
                 last_display_time_ns: None,
                 missed: 0,
+                unfinished: 0,
                 last_report: Instant::now(),
             }),
             headset_period_ns: AtomicU64::new(0),
+            rendering: AtomicU32::new(0),
             report,
         }
     }
@@ -276,6 +353,31 @@ impl FrameFeed {
     /// Records that the game published a frame, captured or not.
     pub fn mark_source(&self, now: Instant) {
         lock(&self.state).source.mark(now);
+    }
+
+    /// Records that the game submitted a frame. Only useful together with `mark_drawn`.
+    pub fn mark_submitted(&self, now: Instant) {
+        lock(&self.state).drawing.submitted(now);
+    }
+
+    /// Records that the GPU has drawn a frame.
+    pub fn mark_drawn(&self, now: Instant) {
+        lock(&self.state).drawing.drawn(now);
+    }
+
+    /// Records how long a copy took.
+    pub fn mark_copied(&self, time: Duration) {
+        lock(&self.state).copying.add(time);
+    }
+
+    /// Records that a headset frame was handed to the GPU. `mark_rendered` has to
+    /// follow when it is done.
+    pub fn mark_rendering(&self) {
+        self.rendering.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn mark_rendered(&self) {
+        self.rendering.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub fn push(&self, frame: FeedFrame) {
@@ -304,19 +406,24 @@ impl FrameFeed {
                 state.missed += (periods - 1).max(0) as u64;
             }
         }
+        // A whole frame later, it is too late for the headset to show it on time.
+        state.unfinished += u64::from(self.rendering.load(Ordering::Relaxed) > 0);
         let frame = state.pacer.tick().cloned().flatten();
 
         let elapsed = now.duration_since(state.last_report);
         if self.report && elapsed >= STATS_INTERVAL {
             let counters = std::mem::take(&mut state.pacer.counters);
             let missed = std::mem::take(&mut state.missed);
-            let source = state.source.take_summary();
-            let headset = state.headset.take_summary();
+            let unfinished = std::mem::take(&mut state.unfinished);
+            let source = state.source.gaps.take_summary();
+            let headset = state.headset.gaps.take_summary();
+            let drawing = state.drawing.take_summary();
+            let copying = state.copying.take_summary();
             let mode = state.pacer.mode;
             state.last_report = now;
             drop(state);
             log::info!(
-                "Pacing {:?}, {:.1} s: game {}, headset {}, repeated {}, skipped {}, average queue {:.2}, missed headset frames {}",
+                "Pacing {:?}, {:.1} s: game {}, headset {}, repeated {}, skipped {}, average queue {:.2}, missed headset frames {}, unfinished headset frames {}, copied in {}, drawn after submit {}",
                 mode,
                 elapsed.as_secs_f64(),
                 source,
@@ -325,6 +432,9 @@ impl FrameFeed {
                 counters.skipped,
                 counters.depth_sum as f64 / counters.ticks.max(1) as f64,
                 missed,
+                unfinished,
+                copying,
+                drawing,
             );
         }
         frame
@@ -336,6 +446,7 @@ mod tests {
     use super::*;
 
     const MS: f64 = 1e-3;
+    const BUFFERED: PacingMode = PacingMode::Buffered { limit: 3 };
 
     /// Cheap deterministic noise in -1..1.
     struct Noise(u64);
@@ -357,12 +468,24 @@ mod tests {
         jitter_s: f64,
         seconds: f64,
     ) -> Vec<i64> {
+        simulate_delayed(mode, source_hz, headset_hz, jitter_s, seconds, |_| 0.0)
+    }
+
+    /// The same, with `delay` giving the lateness of single source frames.
+    fn simulate_delayed(
+        mode: PacingMode,
+        source_hz: f64,
+        headset_hz: f64,
+        jitter_s: f64,
+        seconds: f64,
+        delay: impl Fn(i64) -> f64,
+    ) -> Vec<i64> {
         let mut noise = Noise(0x9E37_79B9_7F4A_7C15);
         let mut pacer = FramePacer::new(mode);
         let mut decimator = Decimator::default();
         let origin = Instant::now();
         let period = Duration::from_secs_f64(1.0 / headset_hz);
-        let mut arrival = |n: i64| 0.1 + n as f64 / source_hz + noise.next() * jitter_s;
+        let mut arrival = |n: i64| 0.1 + n as f64 / source_hz + noise.next() * jitter_s + delay(n);
         let (mut n, mut next_arrival) = (0i64, arrival(0));
         let mut shown = None;
         let mut steps = Vec::new();
@@ -390,49 +513,88 @@ mod tests {
 
     #[test]
     fn drift_costs_one_clean_slip_per_period() {
-        for source_hz in [72.02, 71.98] {
+        // The larger jitter is that of a signal that waits for the GPU.
+        for (source_hz, jitter, limit) in [
+            (72.02, 3.0, 3),
+            (71.98, 3.0, 3),
+            (72.02, 6.0, 4),
+            (71.98, 6.0, 4),
+        ] {
             // 0.02 Hz apart: the phase wraps every 50 s, 12 times in 10 minutes.
-            let buffered = simulate(PacingMode::Buffered, source_hz, 72.0, 3.0 * MS, 600.0);
+            let mode = PacingMode::Buffered { limit };
+            let buffered = simulate(mode, source_hz, 72.0, jitter * MS, 600.0);
             let slips = uneven(&buffered[720..], 1);
-            assert!(slips.len() <= 13, "{source_hz}: {} slips", slips.len());
+            assert!(
+                slips.len() <= 13,
+                "{source_hz}, {jitter} ms: {} slips",
+                slips.len()
+            );
             assert!(
                 slips.windows(2).all(|pair| pair[1] - pair[0] > 72 * 20),
-                "{source_hz}: slips cluster at {slips:?}"
+                "{source_hz}, {jitter} ms: slips cluster at {slips:?}"
             );
 
             // The behaviour being fixed: the same clocks without the queue.
-            let latest = simulate(PacingMode::Latest, source_hz, 72.0, 3.0 * MS, 600.0);
+            let latest = simulate(PacingMode::Latest, source_hz, 72.0, jitter * MS, 600.0);
             assert!(uneven(&latest[720..], 1).len() > 20 * slips.len().max(1));
         }
     }
 
     #[test]
     fn equal_clocks_never_slip_after_settling() {
-        let steps = simulate(PacingMode::Buffered, 72.0, 72.0, 3.0 * MS, 300.0);
-        assert!(uneven(&steps[720..], 1).is_empty());
+        for (jitter, limit) in [(3.0, 3), (6.0, 4)] {
+            let mode = PacingMode::Buffered { limit };
+            let steps = simulate(mode, 72.0, 72.0, jitter * MS, 300.0);
+            assert!(uneven(&steps[720..], 1).is_empty(), "{jitter} ms");
+        }
+    }
+
+    #[test]
+    fn late_frames_cost_nothing_once_one_more_may_wait() {
+        // The statistics of a game look as if one came this late every five seconds.
+        let late = |n: i64| if n % 360 == 0 { 20.0 * MS } else { 0.0 };
+        let uneven_with = |limit| {
+            // Where in the headset frame the game's frames come decides how much it takes.
+            let phases = (0..14).map(|phase| {
+                let steps = simulate_delayed(
+                    PacingMode::Buffered { limit },
+                    72.0,
+                    72.0,
+                    1.0 * MS,
+                    120.0,
+                    |n| late(n) + f64::from(phase) * MS,
+                );
+                // Starts between two of the late frames.
+                uneven(&steps[1620..], 1).len()
+            });
+            phases.max()
+        };
+        // A repeat and a skip for each of the 19 left.
+        assert_eq!(uneven_with(3), Some(2 * 19));
+        assert_eq!(uneven_with(4), Some(0));
     }
 
     #[test]
     fn double_rate_source_advances_evenly() {
-        let steps = simulate(PacingMode::Buffered, 144.0, 72.0, 1.0 * MS, 120.0);
+        let steps = simulate(BUFFERED, 144.0, 72.0, 1.0 * MS, 120.0);
         assert!(uneven(&steps[720..], 2).is_empty());
     }
 
     #[test]
     fn half_rate_source_never_skips_and_alternates() {
-        let steps = simulate(PacingMode::Buffered, 36.0, 72.0, 0.0, 60.0);
+        let steps = simulate(BUFFERED, 36.0, 72.0, 0.0, 60.0);
         assert!(steps[72..].windows(2).all(|pair| pair[0] + pair[1] == 1));
     }
 
     #[test]
     fn faster_non_multiple_source_is_not_decimated() {
-        let steps = simulate(PacingMode::Buffered, 120.0, 72.0, 1.0 * MS, 60.0);
+        let steps = simulate(BUFFERED, 120.0, 72.0, 1.0 * MS, 60.0);
         assert!(steps[720..].iter().all(|&step| step >= 1));
     }
 
     #[test]
     fn pause_repeats_last_frame_and_resumes() {
-        let mut pacer = FramePacer::new(PacingMode::Buffered);
+        let mut pacer = FramePacer::new(BUFFERED);
         assert_eq!(pacer.tick(), None);
         pacer.push(1);
         assert_eq!(pacer.tick(), Some(&1));
@@ -447,11 +609,107 @@ mod tests {
 
     #[test]
     fn queue_is_bounded_while_headset_is_idle() {
-        let mut pacer = FramePacer::new(PacingMode::Buffered);
+        let mut pacer = FramePacer::new(BUFFERED);
         (0..1000).for_each(|n| pacer.push(n));
         assert_eq!(pacer.queue.len(), MAX_DEPTH);
         assert_eq!(pacer.tick(), Some(&998));
         assert_eq!(pacer.tick(), Some(&999));
+    }
+
+    /// Lets the GPU finish each frame the given time after it was submitted.
+    fn drawing_stats(times_ms: &[f64]) -> DrawingStats {
+        let start = Instant::now();
+        let at = |ms: f64| start + Duration::from_secs_f64(ms * MS);
+        let mut events: Vec<_> = (times_ms.iter().enumerate())
+            .flat_map(|(n, time)| {
+                let submitted = 14.0 * n as f64;
+                [(at(submitted), false), (at(submitted + time), true)]
+            })
+            .collect();
+        events.sort();
+        let mut stats = DrawingStats::default();
+        for (time, drawn) in events {
+            if drawn {
+                stats.drawn(time);
+            } else {
+                stats.submitted(time);
+            }
+        }
+        stats
+    }
+
+    #[test]
+    fn drawing_stats_find_what_copies_on_submission_would_miss() {
+        // Always behind or never behind: the copies are steady.
+        for time in [0.5, 10.0] {
+            let stats = drawing_stats(&[time; 100]);
+            assert!(stats.uneven <= 1, "{time} ms: {}", stats.uneven);
+            assert!((stats.times.sum / 100.0 - time).abs() < 0.01);
+        }
+
+        // One frame takes longer than to the next submission: shown a frame later, the
+        // one before is shown twice and this one never.
+        let mut times = [10.0; 100];
+        times[50] = 17.0;
+        let stats = drawing_stats(&times);
+        assert_eq!(stats.uneven, 1 + 2);
+        assert!((stats.times.max - 17.0).abs() < 0.01);
+
+        // Around the time a copy needs to start, every change shows.
+        let times: Vec<_> = (0..100).map(|n| [0.5, 3.0][n / 5 % 2]).collect();
+        assert!(drawing_stats(&times).uneven >= 19);
+    }
+
+    #[test]
+    fn drawing_stats_recover_from_a_lost_signal() {
+        let start = Instant::now();
+        let mut stats = DrawingStats::default();
+        for n in 0..100 {
+            let submitted = start + Duration::from_millis(14 * n);
+            stats.submitted(submitted);
+            if n != 50 {
+                stats.drawn(submitted + Duration::from_millis(10));
+            }
+        }
+        assert!(stats.times.max < 10.01, "{}", stats.times.max);
+    }
+
+    #[test]
+    fn more_frames_wait_only_if_needed() {
+        let mut pacer = FramePacer::new(PacingMode::Buffered { limit: 4 });
+        (0..100).for_each(|n| pacer.push(n));
+        for n in 100..200 {
+            pacer.tick();
+            assert_eq!(pacer.queue.len(), 1);
+            pacer.push(n);
+        }
+
+        // Two frames late, then all at once.
+        pacer.counters = PacerCounters::default();
+        for n in [200, 210, 220] {
+            (0..3).for_each(|_| {
+                pacer.tick();
+            });
+            (n..n + 3).for_each(|n| pacer.push(n));
+        }
+        assert_eq!((pacer.counters.repeated, pacer.counters.skipped), (1, 0));
+        assert_eq!(pacer.queue.len(), 3);
+    }
+
+    #[test]
+    fn headset_frames_still_rendering_at_the_next_one_are_counted() {
+        let feed = FrameFeed::new(BUFFERED, false);
+        for finished_in_time in [true, false, true] {
+            feed.mark_rendering();
+            if finished_in_time {
+                feed.mark_rendered();
+            }
+            feed.tick(0, 0);
+            if !finished_in_time {
+                feed.mark_rendered();
+            }
+        }
+        assert_eq!(lock(&feed.state).unfinished, 1);
     }
 
     #[test]

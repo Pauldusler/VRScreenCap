@@ -1375,11 +1375,14 @@ fn run(
                 #[cfg(feature = "profiling")]
                 profiling::scope!("Encoder Submit");
                 wgpu_context.queue.submit(iter::once(encoder.finish()));
-                if let Some(slot) = captured_slot {
-                    // The capture must not overwrite the slot before then.
-                    wgpu_context
-                        .queue
-                        .on_submitted_work_done(move || drop(slot));
+                if let Some((slot, capture)) = captured_slot.zip(capture.as_ref()) {
+                    let feed = capture.feed.clone();
+                    feed.mark_rendering();
+                    wgpu_context.queue.on_submitted_work_done(move || {
+                        feed.mark_rendered();
+                        // The capture must not overwrite the slot before now.
+                        drop(slot);
+                    });
                 }
             }
 
