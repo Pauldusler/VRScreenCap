@@ -27,11 +27,59 @@ pub struct OpenXRContext {
     /// The runtime can show curved layers.
     pub cylinder_layers: bool,
     pub max_swapchain_size: (u32, u32),
+    /// Mipmap levels that the images of a layer may have.
+    pub max_layer_levels: u32,
+    /// How much to sharpen the screen layer because the runtime blurs it.
+    pub layer_sharpness: f32,
 }
 
 pub const VIEW_TYPE: openxr::ViewConfigurationType = openxr::ViewConfigurationType::PRIMARY_STEREO;
 pub const VIEW_COUNT: u32 = 2;
 pub const SWAPCHAIN_COLOR_FORMAT: InternalColorFormat = InternalColorFormat::Bgra8UnormSrgb;
+
+fn is_steamvr(runtime_name: &str) -> bool {
+    runtime_name.starts_with("SteamVR")
+}
+
+/// SteamVR 2.19.7 loses the Vulkan device as soon as it gets a layer with mipmaps.
+fn max_layer_levels(runtime_name: &str) -> u32 {
+    if is_steamvr(runtime_name) {
+        1
+    } else {
+        u32::MAX
+    }
+}
+
+/// Measured on a Quest 3 with Meta's mirror tool, which shows what arrives in the headset:
+/// with this much, the finest lines have the same contrast as with Meta's runtime.
+fn layer_sharpness(runtime_name: &str) -> f32 {
+    if is_steamvr(runtime_name) {
+        0.5
+    } else {
+        0.0
+    }
+}
+
+/// How much larger the eye images become on SteamVR (twice the size takes 0.9 GB more
+/// video memory and looks the same), and the width where this ends.
+const STEAMVR_EYE_SCALE: f32 = 1.5;
+const STEAMVR_EYE_WIDTH: u32 = 3200;
+
+/// For headsets with a runtime of their own, like Meta's, SteamVR draws all layers into
+/// pictures as large as our eye images, and the other runtime resamples them. At the
+/// recommended size that blurs even a sharp screen layer.
+fn eye_image_size(runtime_name: &str, recommended: (u32, u32), max_size: (u32, u32)) -> (u32, u32) {
+    if !is_steamvr(runtime_name) {
+        return recommended;
+    }
+    let (width, height) = (recommended.0 as f32, recommended.1 as f32);
+    let scale = STEAMVR_EYE_SCALE
+        .min(STEAMVR_EYE_WIDTH as f32 / width)
+        .min(max_size.0 as f32 / width)
+        .min(max_size.1 as f32 / height)
+        .max(1.0);
+    ((width * scale) as u32, (height * scale) as u32)
+}
 
 #[cfg(not(feature = "dist"))]
 pub fn openxr_layers() -> [&'static str; 0] {
@@ -128,6 +176,12 @@ pub fn enable_xr_runtime(app_state: &Mutex<AppState>) -> anyhow::Result<OpenXRCo
 
     let graphics = instance.system_properties(system)?.graphics_properties;
 
+    let max_layer_levels = max_layer_levels(&props.runtime_name);
+    let layer_sharpness = layer_sharpness(&props.runtime_name);
+    if max_layer_levels == 1 {
+        log::info!("Layers get no mipmaps, this runtime cannot handle them");
+    }
+
     Ok(OpenXRContext {
         entry,
         instance,
@@ -139,6 +193,8 @@ pub fn enable_xr_runtime(app_state: &Mutex<AppState>) -> anyhow::Result<OpenXRCo
             graphics.max_swapchain_image_width,
             graphics.max_swapchain_image_height,
         ),
+        max_layer_levels,
+        layer_sharpness,
     })
 }
 
@@ -497,10 +553,20 @@ impl OpenXRContext {
         assert_eq!(views[0], views[1]);
 
         // Create the OpenXR swapchain
-        let resolution = vk::Extent2D {
-            width: views[0].recommended_image_rect_width,
-            height: views[0].recommended_image_rect_height,
-        };
+        let recommended = (
+            views[0].recommended_image_rect_width,
+            views[0].recommended_image_rect_height,
+        );
+        let (width, height) = eye_image_size(
+            &self.props.runtime_name,
+            recommended,
+            (
+                views[0].max_image_rect_width,
+                views[0].max_image_rect_height,
+            ),
+        );
+        log::info!("Eye images: {width}x{height}, recommended {recommended:?}");
+        let resolution = vk::Extent2D { width, height };
 
         //TODO: Enumerate swapchain formats and pick the best one, remember that WGPU gamma corrects everything
         let color_swapchain = Swapchain::new(
@@ -618,4 +684,32 @@ fn create_vk_device(
         }
     };
     Ok((device_extensions, vk_device))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_steamvr_gets_layers_without_mipmaps() {
+        assert_eq!(max_layer_levels("SteamVR/OpenXR"), 1);
+        assert!(max_layer_levels("Oculus") > 1);
+        assert!(max_layer_levels("VirtualDesktopXR") > 1);
+    }
+
+    #[test]
+    fn only_steamvr_gets_larger_eye_images() {
+        let max = (8192, 8192);
+        let quest = (2064, 2272);
+        assert_eq!(eye_image_size("Oculus", quest, max), quest);
+        assert_eq!(eye_image_size("SteamVR/OpenXR", quest, max), (3096, 3408));
+        // Already large, by the user's choice.
+        assert_eq!(
+            eye_image_size("SteamVR/OpenXR", (4400, 4800), max),
+            (4400, 4800)
+        );
+        assert_eq!(eye_image_size("SteamVR/OpenXR", quest, quest), quest);
+        let (width, height) = eye_image_size("SteamVR/OpenXR", (2560, 2560), max);
+        assert_eq!((width, height), (3200, 3200));
+    }
 }

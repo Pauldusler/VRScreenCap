@@ -97,6 +97,26 @@ struct LayerLayout {
     /// Source level that is shrunk to the first level of the layer.
     source_level: u32,
     levels: u32,
+    sharpening: Sharpening,
+}
+
+/// Makes up for a runtime that blurs the layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sharpening {
+    /// Size of an eye image's pixel in pixels of the layer.
+    pixel: f32,
+    strength: f32,
+}
+
+impl Sharpening {
+    fn new(layer_width: u32, pixels_across: f32, strength: f32) -> Self {
+        if strength <= 0.0 {
+            return Self::default();
+        }
+        // In steps, because every change replaces the images.
+        let pixel = (layer_width as f32 / pixels_across * 8.0).round().max(1.0) / 8.0;
+        Self { pixel, strength }
+    }
 }
 
 impl LayerLayout {
@@ -154,6 +174,7 @@ impl LayerLayout {
             rects,
             source_level,
             levels: source_levels - source_level,
+            sharpening: Sharpening::default(),
         })
     }
 
@@ -233,8 +254,13 @@ impl LayerPainter {
         (0..layout.levels)
             .map(|level| {
                 let (width, height) = layout.level_size(level);
-                let params: [[f32; 2]; 4] =
-                    [origin, scale, [width as f32, height as f32], [0.0; 2]];
+                let Sharpening { pixel, strength } = layout.sharpening;
+                let params: [[f32; 2]; 4] = [
+                    origin,
+                    scale,
+                    [width as f32, height as f32],
+                    [pixel, strength],
+                ];
                 let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("Screen Layer Params"),
                     contents: bytemuck::cast_slice(&params),
@@ -394,6 +420,8 @@ pub struct ScreenLayer {
     painter: LayerPainter,
     images: Option<LayerImages>,
     max_size: (u32, u32),
+    max_levels: u32,
+    sharpness: f32,
 }
 
 /// What to show and for whom.
@@ -414,11 +442,15 @@ impl ScreenLayer {
         device: &wgpu::Device,
         texture_layout: &wgpu::BindGroupLayout,
         max_size: (u32, u32),
+        max_levels: u32,
+        sharpness: f32,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             painter: LayerPainter::new(device, texture_layout)?,
             images: None,
             max_size,
+            max_levels,
+            sharpness,
         })
     }
 
@@ -435,16 +467,19 @@ impl ScreenLayer {
         content: LayerContent<'_>,
         prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> anyhow::Result<&'a MipChain>,
     ) -> anyhow::Result<bool> {
-        let Some(layout) = LayerLayout::new(
+        let pixels_across = content.shape.apparent_width() * content.pixel_density;
+        let Some(mut layout) = LayerLayout::new(
             source_size,
             MipChain::level_count(source_size),
             content.mode,
             content.view,
             self.max_size,
-            content.shape.apparent_width() * content.pixel_density,
+            pixels_across,
         ) else {
             return Ok(false);
         };
+        layout.levels = layout.levels.min(self.max_levels);
+        layout.sharpening = Sharpening::new(layout.size.0, pixels_across, self.sharpness);
         let fits = self.images.as_ref().is_some_and(|images| {
             images.layout == layout
                 || (content.keep_images
@@ -783,6 +818,25 @@ mod tests {
     }
 
     #[test]
+    fn sharpening_emphasizes_details_only() {
+        // Lines on the left, one color on the right.
+        let mut renderer = Renderer::new(256, 128, |x, _| {
+            let bright = x < 128 && x % 4 < 2;
+            [if bright { 160 } else { 120 }; 3]
+        });
+        let mut layout = layout((256, 128), StereoMode::Mono, VIEW, 256.0);
+        let pixel = |image: &[[u8; 4]], x: usize| image[64 * 256 + x][0];
+        let soft = paint(&mut renderer, &layout, 1).remove(0);
+        layout.sharpening = Sharpening::new(256, 256.0, 0.5);
+        assert_eq!(layout.sharpening.pixel, 1.0);
+        let sharp = paint(&mut renderer, &layout, 1).remove(0);
+        assert!(pixel(&sharp, 65) > pixel(&soft, 65) + 2);
+        assert!(pixel(&sharp, 67) < pixel(&soft, 67) - 2);
+        assert!(pixel(&sharp, 200).abs_diff(120) <= 1);
+        assert_eq!(Sharpening::new(256, 256.0, 0.0), Sharpening::default());
+    }
+
+    #[test]
     fn shrunk_layer_separates_the_eyes() {
         let mut renderer = Renderer::new(2048, 1024, |x, _| {
             if x < 1024 {
@@ -852,12 +906,20 @@ mod tests {
         .unwrap();
         let device = &context.device;
         let texture_layout = Renderer::texture_layout(device);
-        let mut layer = ScreenLayer::new(device, &texture_layout, xr.max_swapchain_size).unwrap();
+        let mut layer = ScreenLayer::new(
+            device,
+            &texture_layout,
+            xr.max_swapchain_size,
+            xr.max_layer_levels,
+            xr.layer_sharpness,
+        )
+        .unwrap();
         for (source, mode) in [
             ((3840, 2160), StereoMode::Mono),
             ((7680, 2160), StereoMode::FullSbs),
         ] {
-            let layout = layout(source, mode, VIEW, 1350.0);
+            let mut layout = layout(source, mode, VIEW, 1350.0);
+            layout.levels = layout.levels.min(xr.max_layer_levels);
             layer.images = Some(
                 layer
                     .create_images(&session, device, layout, source)

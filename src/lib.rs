@@ -514,6 +514,8 @@ fn run(
         &wgpu_context.device,
         &texture_bind_group_layout,
         xr_context.max_swapchain_size,
+        xr_context.max_layer_levels,
+        xr_context.layer_sharpness,
     )?;
     let mut layer_failed = false;
     // Headset pixels per unit of tangent, known once the views are located.
@@ -706,8 +708,14 @@ fn run(
     // Create a room-scale reference space
     let mut app_space = AppSpace::new(&xr_session)?;
     #[cfg(target_os = "windows")]
-    let mut overlay_layer =
-        overlay.map(|overlay| OverlayLayer::new(overlay, &xr_session, wgpu_context));
+    let mut overlay_layer = overlay.map(|overlay| {
+        OverlayLayer::new(
+            overlay,
+            &xr_session,
+            wgpu_context,
+            xr_context.max_layer_levels,
+        )
+    });
     let mut event_storage = openxr::EventDataBuffer::new();
     let mut session_running = false;
     let mut refresh_rate = 0;

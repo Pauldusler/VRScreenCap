@@ -202,12 +202,13 @@ impl Images {
         session: &openxr::Session<openxr::Vulkan>,
         context: &WgpuContext,
         size: (u32, u32),
+        max_levels: u32,
         pixels: &[[u8; 4]],
     ) -> anyhow::Result<Self> {
         let (source, source_bind_group) =
             painter.create_source(&context.device, &context.queue, size, pixels);
-        let (swapchain, views) =
-            create_layer_images(session, &context.device, size, LEVELS.len() as u32)?;
+        let levels = (LEVELS.len() as u32).min(max_levels);
+        let (swapchain, views) = create_layer_images(session, &context.device, size, levels)?;
         Ok(Self {
             source,
             source_bind_group,
@@ -370,16 +371,18 @@ impl<'a> OverlayLayer<'a> {
         overlay: &'a Overlay,
         session: &openxr::Session<openxr::Vulkan>,
         context: &WgpuContext,
+        max_levels: u32,
     ) -> Self {
         let create = || -> anyhow::Result<Layers> {
             let painter = Painter::new(&context.device)?;
             let empty = vec![[0; 4]; (PANEL_PIXELS.0 * PANEL_PIXELS.1) as usize];
-            let panel = Images::new(&painter, session, context, PANEL_PIXELS, &empty)?;
+            let panel = Images::new(&painter, session, context, PANEL_PIXELS, max_levels, &empty)?;
             let pointer = Images::new(
                 &painter,
                 session,
                 context,
                 (POINTER_PIXELS, POINTER_PIXELS),
+                max_levels,
                 &draw_pointer(),
             )?;
             Ok(Layers {

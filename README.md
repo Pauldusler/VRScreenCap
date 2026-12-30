@@ -92,7 +92,7 @@ You normally do not need this, because changes made in the headset are saved aut
 A 4K screen has about twice as many pixels per direction as the headset can show at the default size. `--smooth=true` (default) averages them, so that text stays calm when you move your head. `--smooth=false` only reads the nearest pixels, which is crisper but shimmers.
 
 ### Sharp layer
-With `--layer=true` (default) the screen is handed to the VR runtime as a layer of its own, which resamples it once instead of twice and keeps text sharper. A layer has no vertical curvature. VRScreenCap draws the screen itself, as with `--layer=false`, if the runtime has no curved layers, if `--smooth=false` is set or if the horizontal curvature is negative. If the runtime rejected the layer, *Reload Screen* in the tray menu tries it again.
+With `--layer=true` (default) the screen is handed to the VR runtime as a layer of its own, which resamples it once instead of twice and keeps text sharper. A layer has no vertical curvature. VRScreenCap draws the screen itself, as with `--layer=false`, if the runtime has no curved layers, if `--smooth=false` is set or if the horizontal curvature is negative. If the runtime rejected the layer, *Reload Screen* in the tray menu tries it again. With SteamVR as the runtime, VRScreenCap uses larger eye images and sharpens the layer slightly, because SteamVR resamples the picture once more; this needs more video memory.
 
 The headset has fewer pixels than a 4K desktop at the default size. For more detail, make the screen appear larger with a lower `--distance` or a higher `--scale`.
 
