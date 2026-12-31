@@ -18,6 +18,7 @@ struct ScreenParams {
     ambient_width: u32,
     stereo_x: f32, // 0.0 = disabled, 1.0 = enabled
     stereo_y: f32, // 0.0 = disabled, 1.0 = enabled
+    sharpness: f32, // 0.0 = none
 };
 
 @group(1) @binding(0)
@@ -83,6 +84,52 @@ fn linear_to_gamma(color: vec3<f32>) -> vec3<f32> {
     );
 }
 
+// Lanczos with two lobes, as in mipmap.wgsl.
+fn lanczos(distance: vec2<f32>) -> vec2<f32> {
+    let square = min(distance * distance, vec2<f32>(4.0));
+    let a = 0.4 * square - 1.0;
+    let b = 0.25 * square - 1.0;
+    return (1.5625 * a * a - 0.5625) * b * b;
+}
+
+// Averages a pixel of the eye image without blurring more than necessary. Starts with
+// the level that is less than twice as fine. `first` and `last` are the eye's part.
+fn sample_sharp(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, first: vec2<f32>, last: vec2<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(t_diffuse));
+    let footprint = max(sqrt(dx * dx + dy * dy) * size, vec2<f32>(1.0));
+    let finest = floor(log2(min(footprint.x, footprint.y)));
+    let level = min(finest, f32(textureNumLevels(t_diffuse)) - 1.0);
+    let level_size = vec2<f32>(textureDimensions(t_diffuse, i32(level)));
+    let factor = footprint / exp2(level);
+    let center = uv * level_size;
+    let low = first * level_size + 0.5;
+    let high = last * level_size - 0.5;
+
+    // Two neighbors are read at once, averaged by the sampler.
+    let start = floor(center - 0.5) - 2.5;
+    var weights: array<vec2<f32>, 4>;
+    var places: array<vec2<f32>, 4>;
+    for (var pair = 0; pair < 4; pair++) {
+        let texel = start + f32(pair) * 2.0;
+        let weight = lanczos((texel - center) / factor);
+        let next_weight = lanczos((texel + 1.0 - center) / factor);
+        let both = weight + next_weight;
+        let share = select(next_weight / both, vec2<f32>(0.0), abs(both) < vec2<f32>(0.00001));
+        weights[pair] = both;
+        let place = texel + clamp(share, vec2<f32>(0.0), vec2<f32>(1.0));
+        places[pair] = clamp(place, low, high) / level_size;
+    }
+    var sum = vec4<f32>(0.0);
+    for (var y = 0; y < 4; y++) {
+        for (var x = 0; x < 4; x++) {
+            let place = vec2<f32>(places[x].x, places[y].y);
+            let color = textureSampleLevel(t_diffuse, s_diffuse, place, level).rgb;
+            sum += vec4<f32>(color, 1.0) * weights[x].x * weights[y].y;
+        }
+    }
+    return sum.rgb / sum.a;
+}
+
 // For screens prepared by the ScreenFilter: linear light with mipmaps.
 @fragment
 fn smooth_fs_main(in: VertexOutput, @builtin(view_index) view_index: i32) -> @location(0) vec4<f32> {
@@ -100,13 +147,26 @@ fn smooth_fs_main(in: VertexOutput, @builtin(view_index) view_index: i32) -> @lo
     let low = first + border;
     let high = max(last - border, low);
 
-    let gx = dx * SMOOTH_FOOTPRINT;
-    let gy = dy * SMOOTH_FOOTPRINT;
-    let color = textureSampleGrad(t_diffuse, s_diffuse, clamp(uv - 0.125 * dx - 0.375 * dy, low, high), gx, gy).rgb
-        + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv + 0.375 * dx - 0.125 * dy, low, high), gx, gy).rgb
-        + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv - 0.375 * dx + 0.125 * dy, low, high), gx, gy).rgb
-        + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv + 0.125 * dx + 0.375 * dy, low, high), gx, gy).rgb;
-    return vec4<f32>(linear_to_gamma(color / 4.0), 1.0);
+    var color: vec3<f32>;
+    if screen_params.sharpness > 0.0 {
+        // Emphasizes what differs from the surrounding pixels.
+        let around = textureSampleGrad(t_diffuse, s_diffuse, clamp(uv - dx, low, high), dx, dy).rgb
+            + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv + dx, low, high), dx, dy).rgb
+            + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv - dy, low, high), dx, dy).rgb
+            + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv + dy, low, high), dx, dy).rgb;
+        color = sample_sharp(uv, dx, dy, first, last);
+        color += (color - around / 4.0) * screen_params.sharpness;
+        color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        let gx = dx * SMOOTH_FOOTPRINT;
+        let gy = dy * SMOOTH_FOOTPRINT;
+        color = textureSampleGrad(t_diffuse, s_diffuse, clamp(uv - 0.125 * dx - 0.375 * dy, low, high), gx, gy).rgb
+            + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv + 0.375 * dx - 0.125 * dy, low, high), gx, gy).rgb
+            + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv - 0.375 * dx + 0.125 * dy, low, high), gx, gy).rgb
+            + textureSampleGrad(t_diffuse, s_diffuse, clamp(uv + 0.125 * dx + 0.375 * dy, low, high), gx, gy).rgb;
+        color /= 4.0;
+    }
+    return vec4<f32>(linear_to_gamma(color), 1.0);
 }
 
 @vertex

@@ -40,79 +40,62 @@ struct ResizeParams {
     origin: vec2<f32>,
     scale: vec2<f32>,
     target_size: vec2<f32>,
-    // The size of an eye image's pixel in target pixels, and how much to sharpen.
-    pixel: f32,
-    sharpness: f32,
+    padding: vec2<f32>,
 };
 
 @group(1) @binding(0)
 var<uniform> resize: ResizeParams;
 
-// Lanczos with two lobes: averages without blurring more than necessary.
-fn lanczos(distance: f32) -> f32 {
-    let x = abs(distance) * 3.14159265;
-    if x < 0.001 {
-        return 1.0;
-    }
-    if x >= 6.2831853 {
-        return 0.0;
-    }
-    return 2.0 * sin(x) * sin(x / 2.0) / (x * x);
+// Lanczos with two lobes: averages without blurring more than necessary. This
+// approximation from AMD's FSR 1 needs no sine.
+fn lanczos(distance: vec2<f32>) -> vec2<f32> {
+    let square = min(distance * distance, vec2<f32>(4.0));
+    let a = 0.4 * square - 1.0;
+    let b = 0.25 * square - 1.0;
+    return (1.5625 * a * a - 0.5625) * b * b;
 }
 
 // Shrinks the rectangle to the target, by a factor of up to about two.
-fn resized(position: vec2<f32>) -> vec3<f32> {
+@fragment
+fn resize_fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let position = in.clip_position.xy;
     let source_size = vec2<f32>(textureDimensions(t_source));
     let corner_a = resize.origin * source_size;
     let corner_b = (resize.origin + resize.scale) * source_size;
-    let first = vec2<i32>(round(min(corner_a, corner_b)));
-    let last = max(vec2<i32>(round(max(corner_a, corner_b))) - 1, first);
+    let first = round(min(corner_a, corner_b));
+    let last = max(round(max(corner_a, corner_b)) - 1.0, first);
     let center = (resize.origin + resize.scale * position / resize.target_size) * source_size;
     let factor = max(abs(resize.scale) * source_size / resize.target_size, vec2<f32>(1.0));
 
     if all(factor < vec2<f32>(1.001)) {
-        let texel = clamp(vec2<i32>(floor(center)), first, last);
-        return textureLoad(t_source, texel, 0).rgb;
+        let texel = vec2<i32>(clamp(floor(center), first, last));
+        return vec4<f32>(textureLoad(t_source, texel, 0).rgb, 1.0);
     }
 
-    let low = vec2<i32>(ceil(center - 2.0 * factor - 0.5));
-    let high = vec2<i32>(floor(center + 2.0 * factor - 0.5));
+    // Two neighbors are read at once, averaged by the sampler: 9 or 16 reads instead of
+    // 36 or 64. That is only inexact where their weights have different signs.
+    let pairs = select(4, 3, max(factor.x, factor.y) <= 1.5);
+    let start = floor(center - 0.5) - f32(pairs - 1) + 0.5;
+    var weights: array<vec2<f32>, 4>;
+    var places: array<vec2<f32>, 4>;
+    for (var pair = 0; pair < pairs; pair++) {
+        let texel = start + f32(pair) * 2.0;
+        let weight = lanczos((texel - center) / factor);
+        let next_weight = lanczos((texel + 1.0 - center) / factor);
+        let both = weight + next_weight;
+        let share = select(next_weight / both, vec2<f32>(0.0), abs(both) < vec2<f32>(0.00001));
+        weights[pair] = both;
+        // Stays inside the rectangle: the other eye may be next to it.
+        let place = texel + clamp(share, vec2<f32>(0.0), vec2<f32>(1.0));
+        places[pair] = clamp(place, first + 0.5, last + 0.5) / source_size;
+    }
     var sum = vec4<f32>(0.0);
-    for (var y = low.y; y <= high.y; y++) {
-        let weight_y = lanczos((f32(y) + 0.5 - center.y) / factor.y);
-        for (var x = low.x; x <= high.x; x++) {
-            let weight = weight_y * lanczos((f32(x) + 0.5 - center.x) / factor.x);
-            // Stays inside the rectangle: the other eye may be next to it.
-            let texel = clamp(vec2<i32>(x, y), first, last);
-            sum += vec4<f32>(textureLoad(t_source, texel, 0).rgb, 1.0) * weight;
+    for (var y = 0; y < pairs; y++) {
+        for (var x = 0; x < pairs; x++) {
+            let place = vec2<f32>(places[x].x, places[y].y);
+            let color = textureSampleLevel(t_source, s_source, place, 0.0).rgb;
+            sum += vec4<f32>(color, 1.0) * weights[x].x * weights[y].y;
         }
     }
-    return sum.rgb / sum.a;
-}
-
-fn sample_nearby(position: vec2<f32>) -> vec3<f32> {
-    // Stays inside the rectangle: the other eye may be next to it.
-    let border = 0.5 / vec2<f32>(textureDimensions(t_source));
-    let corner = resize.origin + resize.scale;
-    let uv = clamp(
-        resize.origin + resize.scale * position / resize.target_size,
-        min(resize.origin, corner) + border,
-        max(resize.origin, corner) - border
-    );
-    return textureSampleLevel(t_source, s_source, uv, 0.0).rgb;
-}
-
-@fragment
-fn resize_fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let position = in.clip_position.xy;
-    var color = resized(position);
-    if resize.sharpness > 0.0 {
-        // Emphasizes what differs from the surrounding pixels of the eye image.
-        let x = vec2<f32>(resize.pixel, 0.0);
-        let y = vec2<f32>(0.0, resize.pixel);
-        let around = sample_nearby(position - x) + sample_nearby(position + x)
-            + sample_nearby(position - y) + sample_nearby(position + y);
-        color += (color - around / 4.0) * resize.sharpness;
-    }
-    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(clamp(sum.rgb / sum.a, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

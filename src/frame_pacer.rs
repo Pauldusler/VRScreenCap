@@ -104,6 +104,27 @@ impl<T> FramePacer<T> {
     }
 }
 
+/// Holds the render loop back if the runtime does not. SteamVR stops doing so while nobody
+/// wears the headset, and hundreds of frames per second would take the GPU away from the
+/// game.
+#[derive(Default)]
+pub struct Brake {
+    due: Option<Instant>,
+}
+
+impl Brake {
+    /// Frames that may come early, for example to catch up after a delay.
+    const EARLY: u32 = 4;
+
+    /// Call once per headset frame. Returns how long to wait before the next one.
+    pub fn delay(&mut self, now: Instant, period: Duration) -> Duration {
+        // A little faster than the headset, so that the runtime sets the pace if it can.
+        let due = self.due.map_or(now, |due| due.max(now)) + period * 9 / 10;
+        self.due = Some(due);
+        due.saturating_duration_since(now + period * Self::EARLY)
+    }
+}
+
 /// Thins out sources that publish a whole multiple of the headset rate, so the
 /// queue sees one frame per headset frame.
 #[derive(Default)]
@@ -444,6 +465,36 @@ impl FrameFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brake_only_stops_a_loop_that_runs_away() {
+        let period = Duration::from_micros(13_889);
+        let mut brake = Brake::default();
+        let mut now = Instant::now();
+        // Paced by the runtime, with late frames and others that catch up.
+        for frame in 0..1000 {
+            assert_eq!(brake.delay(now, period), Duration::ZERO);
+            now += match frame % 100 {
+                50 => period * 4,
+                51..=53 => Duration::from_millis(1),
+                _ => period,
+            };
+        }
+        // Not paced any more.
+        let start = now;
+        for _ in 0..1000 {
+            now += brake.delay(now, period) + Duration::from_millis(1);
+        }
+        let rate = 1000.0 / (now - start).as_secs_f64();
+        assert!((72.0..85.0).contains(&rate), "{rate} fps");
+        // Paced again: no more waiting on top of the runtime.
+        for _ in 0..1000 {
+            now += period;
+            assert_eq!(brake.delay(now, period), Duration::ZERO);
+        }
+        // The rate of the headset is not known yet.
+        assert_eq!(Brake::default().delay(now, Duration::ZERO), Duration::ZERO);
+    }
 
     const MS: f64 = 1e-3;
     const BUFFERED: PacingMode = PacingMode::Buffered { limit: 3 };

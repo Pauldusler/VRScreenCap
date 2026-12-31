@@ -70,6 +70,7 @@ vr-screen-cap.exe [OPTIONS]
     --ambient=true
     --smooth=true
     --layer=true
+    --skip-steamvr=true
     --no-input=false
     --frame-sync=buffered
     --capture-delay-ms=0
@@ -92,9 +93,14 @@ You normally do not need this, because changes made in the headset are saved aut
 A 4K screen has about twice as many pixels per direction as the headset can show at the default size. `--smooth=true` (default) averages them, so that text stays calm when you move your head. `--smooth=false` only reads the nearest pixels, which is crisper but shimmers.
 
 ### Sharp layer
-With `--layer=true` (default) the screen is handed to the VR runtime as a layer of its own, which resamples it once instead of twice and keeps text sharper. A layer has no vertical curvature. VRScreenCap draws the screen itself, as with `--layer=false`, if the runtime has no curved layers, if `--smooth=false` is set or if the horizontal curvature is negative. If the runtime rejected the layer, *Reload Screen* in the tray menu tries it again. With SteamVR as the runtime, VRScreenCap uses larger eye images and sharpens the layer slightly, because SteamVR resamples the picture once more; this needs more video memory.
+With `--layer=true` (default) the screen is handed to the VR runtime as a layer of its own, which resamples it once instead of twice and keeps text sharper. A layer has no vertical curvature. VRScreenCap draws the screen itself, as with `--layer=false`, if the runtime has no curved layers, if `--smooth=false` is set or if the horizontal curvature is negative. If the runtime rejected the layer, *Reload Screen* in the tray menu tries it again. It also does so with SteamVR as the runtime: SteamVR resamples layers once more, so they cost more there without being sharper. VRScreenCap uses slightly larger eye images and sharpens them instead.
 
 The headset has fewer pixels than a 4K desktop at the default size. For more detail, make the screen appear larger with a lower `--distance` or a higher `--scale`.
+
+### SteamVR
+If SteamVR is the active OpenXR runtime and a Meta headset is connected through Link, SteamVR only passes the picture on to Meta's runtime. That costs sharpness, GPU time and several hundred MB of video memory. With `--skip-steamvr=true` (default) VRScreenCap uses Meta's runtime directly in this case. The setting in Windows stays as it is, and VRScreenCap falls back to SteamVR if Meta's runtime finds no headset. Set `--skip-steamvr=false` if you want SteamVR's dashboard or overlays while watching.
+
+OpenXR does not allow this choice to programs that run as administrator, so VRScreenCap uses SteamVR then. The option is read at startup and is called `skip_steamvr` in the json configuration.
 
 ### Frame pacing
 The game and the headset run on separate clocks. Even at the same nominal rate they drift apart, which shows up as phases of stutter when the headset reads the shared image just as the game replaces it.

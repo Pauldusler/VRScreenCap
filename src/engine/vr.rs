@@ -13,6 +13,8 @@ use xr::SystemId;
 
 use crate::{engine::swapchain::SwapchainCreationInfo, utils::commands::AppState};
 
+#[cfg(target_os = "windows")]
+use super::runtime_choice;
 use super::{
     formats::InternalColorFormat, swapchain::Swapchain, WgpuContext, WgpuLoader, WgpuRunner,
     TARGET_VULKAN_VERSION,
@@ -29,8 +31,11 @@ pub struct OpenXRContext {
     pub max_swapchain_size: (u32, u32),
     /// Mipmap levels that the images of a layer may have.
     pub max_layer_levels: u32,
-    /// How much to sharpen the screen layer because the runtime blurs it.
-    pub layer_sharpness: f32,
+    /// Whether the runtime resamples a screen layer only once. Otherwise it costs more
+    /// than drawing the screen into the eye images and is not sharper.
+    pub sharp_layers: bool,
+    /// How much to sharpen the screen in the eye images.
+    pub eye_sharpness: f32,
 }
 
 pub const VIEW_TYPE: openxr::ViewConfigurationType = openxr::ViewConfigurationType::PRIMARY_STEREO;
@@ -50,19 +55,20 @@ fn max_layer_levels(runtime_name: &str) -> u32 {
     }
 }
 
-/// Measured on a Quest 3 with Meta's mirror tool, which shows what arrives in the headset:
-/// with this much, the finest lines have the same contrast as with Meta's runtime.
-fn layer_sharpness(runtime_name: &str) -> f32 {
+/// For headsets with a runtime of their own, like Meta's, SteamVR's pictures are resampled
+/// once more. This makes up for the blur.
+fn eye_sharpness(runtime_name: &str) -> f32 {
     if is_steamvr(runtime_name) {
-        0.5
+        1.0
     } else {
         0.0
     }
 }
 
-/// How much larger the eye images become on SteamVR (twice the size takes 0.9 GB more
-/// video memory and looks the same), and the width where this ends.
-const STEAMVR_EYE_SCALE: f32 = 1.5;
+/// How much larger the eye images become on SteamVR, and the width where this ends.
+/// Larger ones are a little sharper, but take video memory that games need: 1.5 times
+/// the size made a game drop from 72 to 30 fps on a card with 16 GB.
+const STEAMVR_EYE_SCALE: f32 = 1.2;
 const STEAMVR_EYE_WIDTH: u32 = 3200;
 
 /// For headsets with a runtime of their own, like Meta's, SteamVR draws all layers into
@@ -91,16 +97,10 @@ pub fn openxr_layers() -> [&'static str; 0] {
     []
 }
 
-#[cfg_attr(feature = "profiling", profiling::function)]
-pub fn enable_xr_runtime(app_state: &Mutex<AppState>) -> anyhow::Result<OpenXRContext> {
-    #[cfg(not(target_os = "android"))]
-    let entry = openxr::Entry::linked();
-    #[cfg(target_os = "android")]
-    let entry = unsafe { openxr::Entry::load()? };
+/// The instance, what the runtime says about itself, and whether it has curved layers.
+type CreatedInstance = (openxr::Instance, openxr::InstanceProperties, bool);
 
-    #[cfg(target_os = "android")]
-    entry.initialize_android_loader()?;
-
+fn create_instance(entry: &openxr::Entry) -> anyhow::Result<CreatedInstance> {
     let available_extensions = entry.enumerate_extensions()?;
     log::info!("Available extensions: {:?}", available_extensions);
     assert!(available_extensions.khr_vulkan_enable2);
@@ -146,6 +146,54 @@ pub fn enable_xr_runtime(app_state: &Mutex<AppState>) -> anyhow::Result<OpenXRCo
         props.runtime_name,
         props.runtime_version
     );
+    let cylinder_layers = enabled_extensions.khr_composition_layer_cylinder;
+    Ok((instance, props, cylinder_layers))
+}
+
+/// Meta's runtime if SteamVR is active, but only passes the picture on to it.
+#[cfg(target_os = "windows")]
+fn create_meta_instance(entry: &openxr::Entry) -> Option<CreatedInstance> {
+    let manifest = runtime_choice::meta_behind_steamvr()?;
+    runtime_choice::use_runtime(Some(&manifest));
+    let created = create_instance(entry).and_then(|created| {
+        // Fails unless a headset is connected this way.
+        created.0.system(openxr::FormFactor::HEAD_MOUNTED_DISPLAY)?;
+        Ok(created)
+    });
+    match created {
+        Ok(created) => {
+            log::info!("Using the headset's own runtime instead of SteamVR");
+            Some(created)
+        }
+        Err(err) => {
+            log::info!("Using SteamVR, Meta's runtime has no headset: {err:#}");
+            runtime_choice::use_runtime(None);
+            None
+        }
+    }
+}
+
+#[cfg_attr(feature = "profiling", profiling::function)]
+pub fn enable_xr_runtime(
+    app_state: &Mutex<AppState>,
+    skip_steamvr: bool,
+) -> anyhow::Result<OpenXRContext> {
+    #[cfg(not(target_os = "android"))]
+    let entry = openxr::Entry::linked();
+    #[cfg(target_os = "android")]
+    let entry = unsafe { openxr::Entry::load()? };
+
+    #[cfg(target_os = "android")]
+    entry.initialize_android_loader()?;
+
+    #[cfg(target_os = "windows")]
+    let direct = skip_steamvr.then(|| create_meta_instance(&entry)).flatten();
+    #[cfg(not(target_os = "windows"))]
+    let direct = None;
+    let (instance, props, cylinder_layers) = match direct {
+        Some(created) => created,
+        None => create_instance(&entry)?,
+    };
 
     // Request a form factor from the device (HMD, Handheld, etc.)
     let system = loop {
@@ -177,7 +225,8 @@ pub fn enable_xr_runtime(app_state: &Mutex<AppState>) -> anyhow::Result<OpenXRCo
     let graphics = instance.system_properties(system)?.graphics_properties;
 
     let max_layer_levels = max_layer_levels(&props.runtime_name);
-    let layer_sharpness = layer_sharpness(&props.runtime_name);
+    let sharp_layers = !is_steamvr(&props.runtime_name);
+    let eye_sharpness = eye_sharpness(&props.runtime_name);
     if max_layer_levels == 1 {
         log::info!("Layers get no mipmaps, this runtime cannot handle them");
     }
@@ -188,13 +237,14 @@ pub fn enable_xr_runtime(app_state: &Mutex<AppState>) -> anyhow::Result<OpenXRCo
         props,
         system,
         blend_mode,
-        cylinder_layers: enabled_extensions.khr_composition_layer_cylinder,
+        cylinder_layers,
         max_swapchain_size: (
             graphics.max_swapchain_image_width,
             graphics.max_swapchain_image_height,
         ),
         max_layer_levels,
-        layer_sharpness,
+        sharp_layers,
+        eye_sharpness,
     })
 }
 
@@ -702,14 +752,14 @@ mod tests {
         let max = (8192, 8192);
         let quest = (2064, 2272);
         assert_eq!(eye_image_size("Oculus", quest, max), quest);
-        assert_eq!(eye_image_size("SteamVR/OpenXR", quest, max), (3096, 3408));
+        assert_eq!(eye_image_size("SteamVR/OpenXR", quest, max), (2476, 2726));
         // Already large, by the user's choice.
         assert_eq!(
             eye_image_size("SteamVR/OpenXR", (4400, 4800), max),
             (4400, 4800)
         );
         assert_eq!(eye_image_size("SteamVR/OpenXR", quest, quest), quest);
-        let (width, height) = eye_image_size("SteamVR/OpenXR", (2560, 2560), max);
+        let (width, height) = eye_image_size("SteamVR/OpenXR", (3000, 3000), max);
         assert_eq!((width, height), (3200, 3200));
     }
 }

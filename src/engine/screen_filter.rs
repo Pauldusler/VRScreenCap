@@ -5,12 +5,15 @@
 //! head movement, and text shimmers. Averaged copies in halving sizes (mipmaps)
 //! prevent that. They hold linear light, as averaging gamma values is wrong.
 
+use std::sync::Weak;
+
 use anyhow::Context;
 
 use super::{
     formats::InternalColorFormat,
     texture::{Bound, Texture2D},
 };
+use crate::frame_pacer::SlotLease;
 
 const FORMAT: InternalColorFormat = InternalColorFormat::Bgra8UnormSrgb;
 /// Enough for a screen that is 16 times larger than its image in the headset.
@@ -32,6 +35,8 @@ pub struct MipChain {
     pub level_bind_groups: Vec<wgpu::BindGroup>,
     /// For `smooth_fs_main`.
     pub all_levels: wgpu::BindGroup,
+    /// The frame that was averaged last, if it can be recognized.
+    content: Option<Weak<SlotLease>>,
 }
 
 impl MipChain {
@@ -92,18 +97,28 @@ impl ScreenFilter {
     }
 
     /// Records the averaging of `source`. The result stays valid until the next call.
+    /// `frame` identifies the content. Without it, the averaging is done every time.
     #[cfg_attr(feature = "profiling", profiling::function)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         source: &Texture2D<Bound>,
+        frame: Option<Weak<SlotLease>>,
     ) -> anyhow::Result<&MipChain> {
         let size = (source.texture.width(), source.texture.height());
         if self.chain.as_ref().map(|chain| chain.size) != Some(size) {
             self.chain = Some(self.create_chain(device, size)?);
         }
-        let chain = self.chain.as_ref().context("No mipmaps created")?;
+        let chain = self.chain.as_mut().context("No mipmaps created")?;
+        let unchanged = matches!(
+            (&chain.content, &frame),
+            (Some(averaged), Some(new)) if averaged.ptr_eq(new)
+        );
+        if unchanged {
+            return Ok(chain);
+        }
+        chain.content = frame;
 
         let sources = std::iter::once(source.bind_group()).chain(&chain.level_bind_groups);
         for (index, (target, source)) in chain.levels.iter().zip(sources).enumerate() {
@@ -176,6 +191,7 @@ impl ScreenFilter {
             size,
             level_bind_groups: levels.iter().map(bind_group).collect(),
             all_levels: bind_group(&texture.create_view(&Default::default())),
+            content: None,
             levels,
         })
     }
@@ -205,6 +221,7 @@ pub(super) mod tests {
         params_layout: wgpu::BindGroupLayout,
         plain: wgpu::RenderPipeline,
         smooth: wgpu::RenderPipeline,
+        sharpness: f32,
     }
 
     impl Renderer {
@@ -349,6 +366,7 @@ pub(super) mod tests {
                 filter: ScreenFilter::new(&device, Self::texture_layout(&device)).unwrap(),
                 source,
                 params_layout,
+                sharpness: 0.0,
                 device,
                 queue,
             }
@@ -382,7 +400,7 @@ pub(super) mod tests {
                     wgpu::BufferUsages::UNIFORM,
                 ),
                 buffer(
-                    bytemuck::cast_slice(&[config.uniform(1.0, 1, 1, &mode)]),
+                    bytemuck::cast_slice(&[config.uniform(1.0, 1, 1, &mode, self.sharpness)]),
                     wgpu::BufferUsages::UNIFORM,
                 ),
                 buffer(
@@ -438,7 +456,7 @@ pub(super) mod tests {
                     &self.smooth,
                     &self
                         .filter
-                        .prepare(device, &mut encoder, &self.source)
+                        .prepare(device, &mut encoder, &self.source, None)
                         .unwrap()
                         .all_levels,
                 )
@@ -553,6 +571,27 @@ pub(super) mod tests {
         assert!(right.iter().all(|pixel| near(pixel, [100, 100, 100])));
     }
 
+    #[test]
+    fn sharpening_emphasizes_details_only() {
+        // Lines on the left, one color on the right.
+        let mut renderer = Renderer::new(1000, 1000, |x, _| {
+            let bright = x < 500 && x % 16 < 8;
+            [if bright { 160 } else { 120 }; 3]
+        });
+        let mut row = |sharpness| {
+            renderer.sharpness = sharpness;
+            let start = (IMAGE_SIZE / 2 * IMAGE_SIZE) as usize;
+            renderer.draw(true, StereoMode::Mono, 0.0)[start..start + IMAGE_SIZE as usize].to_vec()
+        };
+        let contrast = |row: &[[u8; 4]]| {
+            let lines = row[20..100].iter().map(|pixel| pixel[0]);
+            lines.clone().max().unwrap() - lines.min().unwrap()
+        };
+        let (soft, sharp) = (row(0.0), row(0.5));
+        assert!(contrast(&sharp) > contrast(&soft) + 5);
+        assert!(sharp[200][0].abs_diff(120) <= 1);
+    }
+
     /// `cargo test --release -- --ignored --nocapture cost`
     #[test]
     #[ignore]
@@ -565,7 +604,7 @@ pub(super) mod tests {
                 for _ in 0..passes {
                     renderer
                         .filter
-                        .prepare(&renderer.device, &mut encoder, &renderer.source)
+                        .prepare(&renderer.device, &mut encoder, &renderer.source, None)
                         .unwrap();
                 }
                 renderer.queue.submit([encoder.finish()]);

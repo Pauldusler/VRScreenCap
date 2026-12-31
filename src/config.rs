@@ -19,6 +19,7 @@ pub struct ScreenParamsUniform {
     ambient_width: u32,
     stereo_x: f32,
     stereo_y: f32,
+    sharpness: f32,
 }
 
 /// How the eyes find their parts of the screen.
@@ -83,6 +84,9 @@ pub struct AppConfig {
     // Hands the screen to the VR runtime as a layer of its own, which is sharper; needs smooth, default: true, usage: --layer=true
     #[clap(long, value_parser, default_value_t = true)]
     pub layer: bool,
+    // Uses Meta's runtime directly if SteamVR is active but only passes the picture on to it, default: true, usage: --skip-steamvr=true (read at startup)
+    #[clap(long, action = clap::ArgAction::Set, default_value_t = true)]
+    pub skip_steamvr: bool,
     // Disables all input from controllers, usefull when using hand-tracking mode from Virtual Desktop: false, usage: --no-input=false
     #[clap(short, long, value_parser, default_value_t = false)]
     pub no_input: bool,
@@ -166,6 +170,7 @@ impl AppConfig {
         screen_width: u32,
         ambient_width: u32,
         stereo_mode: &StereoMode,
+        sharpness: f32,
     ) -> ScreenParamsUniform {
         ScreenParamsUniform {
             x_curvature: self.x_curvature,
@@ -193,6 +198,7 @@ impl AppConfig {
                 StereoMode::Tab | StereoMode::FullTab => 1.0,
                 _ => 0.0,
             },
+            sharpness,
         }
     }
 }
@@ -217,6 +223,7 @@ impl Default for AppConfig {
             ambient: true,
             smooth: true,
             layer: true,
+            skip_steamvr: true,
         }
     }
 }
@@ -318,6 +325,16 @@ mod tests {
         assert!(config.flip_x && config.swap_eyes);
         config.set_settings(AppConfig::default().settings());
         assert_eq!(config.settings(), AppConfig::default().settings());
+    }
+
+    #[test]
+    fn steamvr_is_skipped_unless_asked_otherwise() {
+        let parse = |arguments: &[&str]| AppConfig::try_parse_from(arguments).unwrap();
+        assert!(parse(&["vr-screen-cap"]).skip_steamvr);
+        assert!(!parse(&["vr-screen-cap", "--skip-steamvr=false"]).skip_steamvr);
+        let file = |text| serde_json::from_str::<AppConfig>(text).unwrap();
+        assert!(file("{}").skip_steamvr);
+        assert!(!file(r#"{"skip_steamvr":false}"#).skip_steamvr);
     }
 
     #[test]

@@ -1,4 +1,9 @@
 #[cfg(target_os = "windows")]
+use ::windows::Wdk::Graphics::Direct3D::{
+    D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH,
+    D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
+};
+#[cfg(target_os = "windows")]
 use ::windows::Win32::{
     Foundation::GetLastError,
     Security::{
@@ -30,7 +35,7 @@ use engine::{
     vr::{enable_xr_runtime, OpenXRContext, SWAPCHAIN_COLOR_FORMAT, VIEW_COUNT, VIEW_TYPE},
     WgpuContext, WgpuLoader,
 };
-use frame_pacer::FrameFeed;
+use frame_pacer::{Brake, FrameFeed};
 use language::Language;
 use loaders::{blank_loader::BlankLoader, CaptureSource, Loader, StereoMode};
 use log::error;
@@ -148,7 +153,14 @@ pub fn launch() {
         }
     };
 
-    let mut xr_context = match enable_xr_runtime(&app.state) {
+    let mut config_context = config::ConfigContext::try_setup().unwrap_or(None);
+    let skip_steamvr = config_context
+        .as_ref()
+        .and_then(|context| context.last_config.clone())
+        .unwrap_or_else(AppConfig::parse)
+        .skip_steamvr;
+
+    let mut xr_context = match enable_xr_runtime(&app.state, skip_steamvr) {
         Ok(xr_context) => xr_context,
         Err(err) => {
             log::error!("Failed to enable OpenXR runtime: {}", err);
@@ -163,8 +175,6 @@ pub fn launch() {
             return;
         }
     };
-
-    let mut config_context = config::ConfigContext::try_setup().unwrap_or(None);
 
     #[cfg(target_os = "windows")]
     let overlay = match overlay::Overlay::start() {
@@ -213,6 +223,31 @@ fn try_elevate_priority() {
         if let Err(err) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) }
         {
             log::warn!("Failed to set thread priority to max! {}", err);
+        }
+
+        raise_gpu_priority();
+    }
+}
+
+/// Windows may prefer the game so much that copies of its frames wait for up to a
+/// quarter of a second, although each takes less than a millisecond. The priority of a
+/// D3D11 device only counts among devices of the same class, so the class has to change.
+/// Has to come before any device is created.
+#[cfg(target_os = "windows")]
+fn raise_gpu_priority() {
+    let set =
+        |class| unsafe { D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class) };
+    // Realtime needs the privilege that was just requested.
+    for (name, class) in [
+        ("realtime", D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME),
+        ("high", D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH),
+    ] {
+        match set(class) {
+            Ok(()) => {
+                log::info!("GPU scheduling class: {name}");
+                return;
+            }
+            Err(err) => log::warn!("GPU scheduling class {name} not granted: {err}"),
         }
     }
 }
@@ -414,7 +449,13 @@ fn run(
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Screen Params Buffer"),
-                contents: bytemuck::cast_slice(&[app_config.uniform(1.0, 1, 1, &stereo_mode)]),
+                contents: bytemuck::cast_slice(&[app_config.uniform(
+                    1.0,
+                    1,
+                    1,
+                    &stereo_mode,
+                    xr_context.eye_sharpness,
+                )]),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
 
@@ -515,7 +556,6 @@ fn run(
         &texture_bind_group_layout,
         xr_context.max_swapchain_size,
         xr_context.max_layer_levels,
-        xr_context.layer_sharpness,
     )?;
     let mut layer_failed = false;
     // Headset pixels per unit of tangent, known once the views are located.
@@ -719,6 +759,8 @@ fn run(
     let mut event_storage = openxr::EventDataBuffer::new();
     let mut session_running = false;
     let mut refresh_rate = 0;
+    let mut brake = Brake::default();
+    let mut brake_delay = std::time::Duration::ZERO;
     let mut swapchain = None;
     let mut screen_invalidated = false;
     let mut screen_params_changed = true;
@@ -1014,6 +1056,7 @@ fn run(
                     screen_texture.texture.width() * width_multiplier,
                     ambient_texture.current().texture.width() * width_multiplier,
                     &stereo_mode,
+                    xr_context.eye_sharpness,
                 )]),
             );
             screen_params_changed = false;
@@ -1094,8 +1137,17 @@ fn run(
                 #[cfg(feature = "profiling")]
                 profiling::scope!("Wait for frame");
 
+                if !brake_delay.is_zero() {
+                    std::thread::sleep(brake_delay);
+                }
                 frame_wait.wait()?
             };
+            brake_delay = brake.delay(
+                std::time::Instant::now(),
+                std::time::Duration::from_nanos(
+                    xr_frame_state.predicted_display_period.as_nanos().max(0) as u64,
+                ),
+            );
 
             let new_refresh_rate =
                 refresh_rate_millihertz(xr_frame_state.predicted_display_period.as_nanos());
@@ -1233,7 +1285,8 @@ fn run(
                 );
                 blit_pass.draw_indexed(0..3, 0, 0..1);
             }
-            let wants_layer = app_config.smooth && app_config.layer && !layer_failed;
+            let wants_layer =
+                app_config.smooth && app_config.layer && xr_context.sharp_layers && !layer_failed;
             let mut layer_shape = screen
                 .layer_shape(app_config.x_curvature, app_config.y_curvature)
                 .filter(|shape| {
@@ -1258,7 +1311,9 @@ fn run(
                             || last_change.is_some_and(|last| last.elapsed() < SETTLE_TIME),
                         frame: captured_slot.as_ref().map(Arc::downgrade),
                     },
-                    |encoder| screen_filter.prepare(&wgpu_context.device, encoder, frame_texture),
+                    |encoder, frame| {
+                        screen_filter.prepare(&wgpu_context.device, encoder, frame_texture, frame)
+                    },
                 );
                 match drawn {
                     Ok(true) => {}
@@ -1277,8 +1332,12 @@ fn run(
             let screen_source = if layer_shape.is_some() {
                 None
             } else if app_config.smooth {
-                let mipmaps =
-                    screen_filter.prepare(&wgpu_context.device, &mut encoder, frame_texture)?;
+                let mipmaps = screen_filter.prepare(
+                    &wgpu_context.device,
+                    &mut encoder,
+                    frame_texture,
+                    captured_slot.as_ref().map(Arc::downgrade),
+                )?;
                 Some((&smooth_render_pipeline, &mipmaps.all_levels))
             } else {
                 Some((&screen_render_pipeline, frame_texture.bind_group()))

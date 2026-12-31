@@ -1,6 +1,6 @@
 [package]
 name = "vr-screen-cap"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 edition = "2021"
 build = "build.rs"
 authors = ["Jacopo Libe <jacopo.libe@gmail.com>"]
@@ -42,6 +42,8 @@ tobj = "4.0.0"
 tray-item = "0.8.0"
 windows = { version = "0.51.1", features = [
         "Win32_System_LibraryLoader",
+        "Wdk_Graphics_Direct3D",
+        "Win32_System_Registry",
         "Win32_System_RemoteDesktop",
         "Win32_System_Memory",
         "Win32_Security",

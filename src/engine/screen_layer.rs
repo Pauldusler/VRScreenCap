@@ -97,26 +97,6 @@ struct LayerLayout {
     /// Source level that is shrunk to the first level of the layer.
     source_level: u32,
     levels: u32,
-    sharpening: Sharpening,
-}
-
-/// Makes up for a runtime that blurs the layer.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Sharpening {
-    /// Size of an eye image's pixel in pixels of the layer.
-    pixel: f32,
-    strength: f32,
-}
-
-impl Sharpening {
-    fn new(layer_width: u32, pixels_across: f32, strength: f32) -> Self {
-        if strength <= 0.0 {
-            return Self::default();
-        }
-        // In steps, because every change replaces the images.
-        let pixel = (layer_width as f32 / pixels_across * 8.0).round().max(1.0) / 8.0;
-        Self { pixel, strength }
-    }
 }
 
 impl LayerLayout {
@@ -174,7 +154,6 @@ impl LayerLayout {
             rects,
             source_level,
             levels: source_levels - source_level,
-            sharpening: Sharpening::default(),
         })
     }
 
@@ -254,13 +233,8 @@ impl LayerPainter {
         (0..layout.levels)
             .map(|level| {
                 let (width, height) = layout.level_size(level);
-                let Sharpening { pixel, strength } = layout.sharpening;
-                let params: [[f32; 2]; 4] = [
-                    origin,
-                    scale,
-                    [width as f32, height as f32],
-                    [pixel, strength],
-                ];
+                let params: [[f32; 2]; 4] =
+                    [origin, scale, [width as f32, height as f32], [0.0; 2]];
                 let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("Screen Layer Params"),
                     contents: bytemuck::cast_slice(&params),
@@ -421,7 +395,6 @@ pub struct ScreenLayer {
     images: Option<LayerImages>,
     max_size: (u32, u32),
     max_levels: u32,
-    sharpness: f32,
 }
 
 /// What to show and for whom.
@@ -443,14 +416,12 @@ impl ScreenLayer {
         texture_layout: &wgpu::BindGroupLayout,
         max_size: (u32, u32),
         max_levels: u32,
-        sharpness: f32,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             painter: LayerPainter::new(device, texture_layout)?,
             images: None,
             max_size,
             max_levels,
-            sharpness,
         })
     }
 
@@ -465,7 +436,10 @@ impl ScreenLayer {
         encoder: &mut wgpu::CommandEncoder,
         source_size: (u32, u32),
         content: LayerContent<'_>,
-        prepare: impl FnOnce(&mut wgpu::CommandEncoder) -> anyhow::Result<&'a MipChain>,
+        prepare: impl FnOnce(
+            &mut wgpu::CommandEncoder,
+            Option<Weak<SlotLease>>,
+        ) -> anyhow::Result<&'a MipChain>,
     ) -> anyhow::Result<bool> {
         let pixels_across = content.shape.apparent_width() * content.pixel_density;
         let Some(mut layout) = LayerLayout::new(
@@ -479,7 +453,6 @@ impl ScreenLayer {
             return Ok(false);
         };
         layout.levels = layout.levels.min(self.max_levels);
-        layout.sharpening = Sharpening::new(layout.size.0, pixels_across, self.sharpness);
         let fits = self.images.as_ref().is_some_and(|images| {
             images.layout == layout
                 || (content.keep_images
@@ -500,7 +473,7 @@ impl ScreenLayer {
             return Ok(true);
         }
 
-        let source = prepare(encoder)?;
+        let source = prepare(encoder, content.frame.clone())?;
         images.content = None;
         for eye in &mut images.eyes {
             let index = eye.swapchain.acquire_image()? as usize;
@@ -716,7 +689,7 @@ mod tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         let source = renderer
             .filter
-            .prepare(device, &mut encoder, &renderer.source)
+            .prepare(device, &mut encoder, &renderer.source, None)
             .unwrap();
         for _ in 0..repeat {
             painter
@@ -818,22 +791,44 @@ mod tests {
     }
 
     #[test]
-    fn sharpening_emphasizes_details_only() {
-        // Lines on the left, one color on the right.
-        let mut renderer = Renderer::new(256, 128, |x, _| {
-            let bright = x < 128 && x % 4 < 2;
-            [if bright { 160 } else { 120 }; 3]
-        });
-        let mut layout = layout((256, 128), StereoMode::Mono, VIEW, 256.0);
-        let pixel = |image: &[[u8; 4]], x: usize| image[64 * 256 + x][0];
-        let soft = paint(&mut renderer, &layout, 1).remove(0);
-        layout.sharpening = Sharpening::new(256, 256.0, 0.5);
-        assert_eq!(layout.sharpening.pixel, 1.0);
-        let sharp = paint(&mut renderer, &layout, 1).remove(0);
-        assert!(pixel(&sharp, 65) > pixel(&soft, 65) + 2);
-        assert!(pixel(&sharp, 67) < pixel(&soft, 67) - 2);
-        assert!(pixel(&sharp, 200).abs_diff(120) <= 1);
-        assert_eq!(Sharpening::new(256, 256.0, 0.0), Sharpening::default());
+    fn shrinking_keeps_the_contrast_of_fine_lines() {
+        // What Lanczos leaves of waves, calculated without any of the shader's shortcuts.
+        let exact = |factor: f64, period: f64| {
+            let lanczos = |x: f64| match x.abs() * std::f64::consts::PI {
+                x if x < 0.001 => 1.0,
+                x if x >= std::f64::consts::TAU => 0.0,
+                x => 2.0 * x.sin() * (x / 2.0).sin() / (x * x),
+            };
+            let weights = (-40..=40).map(|step| f64::from(step) / 10.0);
+            let sum: f64 = weights.clone().map(|x| lanczos(x / factor)).sum();
+            let wave = |x: f64| lanczos(x / factor) * (x * std::f64::consts::TAU / period).cos();
+            weights.map(wave).sum::<f64>() / sum
+        };
+        for (across, factor) in [(188.0, 1.45), (160.0, 1.6), (128.0, 2.0)] {
+            let layout = layout((512, 256), StereoMode::Mono, VIEW, across);
+            assert!((512.0 / f64::from(layout.size.0) - factor).abs() < 0.05);
+            let factor = 512.0 / f64::from(layout.size.0);
+            for period in [5.0, 7.0, 10.0] {
+                let mut renderer = Renderer::new(512, 256, |x, _| {
+                    let wave = (f64::from(x) * std::f64::consts::TAU / period).cos();
+                    // Around a medium brightness, as linear light.
+                    let linear: f64 = 0.4 + 0.2 * wave;
+                    [((1.055 * linear.powf(1.0 / 2.4) - 0.055) * 255.0).round() as u8; 3]
+                });
+                let image = &paint(&mut renderer, &layout, 1)[0];
+                let start = (layout.size.0 * layout.size.1 / 2) as usize;
+                let row: Vec<f64> = image[start + 8..start + layout.size.0 as usize - 8]
+                    .iter()
+                    .map(|pixel| ((f64::from(pixel[0]) / 255.0 + 0.055) / 1.055).powf(2.4) - 0.4)
+                    .collect();
+                // The spread of a wave is its height divided by the square root of two.
+                let spread =
+                    (row.iter().map(|value| value * value).sum::<f64>() / row.len() as f64).sqrt();
+                let (contrast, expected) = (spread * 2f64.sqrt() / 0.2, exact(factor, period));
+                println!("factor {factor:.2}, period {period}: {contrast:.2}, exact {expected:.2}");
+                assert!((contrast - expected).abs() < 0.08);
+            }
+        }
     }
 
     #[test]
@@ -885,7 +880,7 @@ mod tests {
         use crate::engine::{vr::enable_xr_runtime, WgpuLoader};
 
         let state = std::sync::Mutex::new(crate::utils::commands::AppState::default());
-        let mut xr = enable_xr_runtime(&state).unwrap();
+        let mut xr = enable_xr_runtime(&state, false).unwrap();
         println!(
             "{}: cylinders {}, up to {:?}",
             xr.props.runtime_name, xr.cylinder_layers, xr.max_swapchain_size
@@ -911,7 +906,6 @@ mod tests {
             &texture_layout,
             xr.max_swapchain_size,
             xr.max_layer_levels,
-            xr.layer_sharpness,
         )
         .unwrap();
         for (source, mode) in [
